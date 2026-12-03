@@ -153,8 +153,10 @@ final class DisplayControlManager: ObservableObject {
                 case .ddc:
                     updated[index].detail = "DDC/CI"
                     if let values = DDCControl.shared.read(command: .brightness, displayID: display.id), values.max > 0 {
-                        updated[index].brightnessMax = values.max
-                        updated[index].brightness = Double(values.current) / Double(values.max)
+                        let maximum = min(max(values.max, 1), UInt16(Self.ddcMaxLimit))
+                        updated[index].brightnessMax = maximum
+                        let ddcNormalized = Double(min(values.current, maximum)) / Double(maximum)
+                        updated[index].brightness = Self.joinBrightness(ddc: ddcNormalized, fallback: savedBrightness)
                     } else {
                         // 回读失败不隐藏滑块：保留 DDC 写入能力，UI 用持久化值占位，
                         // 拖动仍会真实写入显示器（很多显示器只写不读）。
@@ -318,8 +320,11 @@ final class DisplayControlManager: ObservableObject {
                 states[index].isMuted = Self.systemOutputMuted()
             case .ddc:
                 if let values = DDCControl.shared.read(command: .brightness, displayID: display.id), values.max > 0 {
-                    states[index].brightnessMax = values.max
-                    states[index].brightness = Double(values.current) / Double(values.max)
+                    let maximum = min(max(values.max, 1), UInt16(Self.ddcMaxLimit))
+                    states[index].brightnessMax = maximum
+                    let ddcNormalized = Double(min(values.current, maximum)) / Double(maximum)
+                    let fallback = Self.savedValue(.brightness, for: display.stableID)
+                    states[index].brightness = Self.joinBrightness(ddc: ddcNormalized, fallback: fallback)
                 }
                 if Self.hasVolumeScalar(Self.defaultOutputDevice()),
                    let values = DDCControl.shared.read(command: .volume, displayID: display.id), values.max > 0 {
@@ -374,6 +379,34 @@ final class DisplayControlManager: ObservableObject {
         return json
     }
 
+    // MARK: - 混合亮度映射（对齐 MonitorControl combined brightness）
+    //
+    // 纯 DDC 硬件背光有物理下限（多数显示器最低仍有 15%~30% 亮度），因此滑块拖到 0
+    // 也无法全黑，且低亮区几乎无变化 → 感觉"不灵敏"。MonitorControl 的做法是把滑块
+    // 拆成两段：低段用 Gamma 软件调光（连续、可到 0），高段才用 DDC 硬件背光。
+    // 这里采用相同的 switching point = 0.5（MonitorControl 默认值）。
+
+    private static let brightnessSwitchPoint = 0.5
+    private static let ddcMaxLimit: Double = 100   // DDC_MAX_DETECT_LIMIT，防止异常 max 吞掉整个量程
+
+    /// 滑块归一化值(0~1) → (DDC 归一化值, Gamma 归一化值)
+    private static func splitBrightness(_ value: Double) -> (ddc: Double, gamma: Double) {
+        let v = min(max(value, 0), 1)
+        let point = brightnessSwitchPoint
+        if v >= point {
+            return ((v - point) / (1 - point), 1)
+        }
+        return (0, v / point)
+    }
+
+    /// DDC 回读归一化值 → 滑块归一化值（低段 DDC 恒为 0，用持久化值反推）
+    private static func joinBrightness(ddc: Double, fallback: Double?) -> Double {
+        if ddc > 0.001 { return brightnessSwitchPoint + min(max(ddc, 0), 1) * (1 - brightnessSwitchPoint) }
+        // DDC 为 0：处于 Gamma 低段（含 0.5 临界点，此时 DDC 恰为 0 而 Gamma=1）。
+        // Gamma 值无法从硬件回读，持久化滑块值是唯一来源，直接采用。
+        return min(max(fallback ?? 0, 0), 1)
+    }
+
     // MARK: - 底层执行（workQueue）
 
     private static func applyBrightnessLocked(_ value: Double, to state: DisplayControlState) {
@@ -382,8 +415,13 @@ final class DisplayControlManager: ObservableObject {
         case .appleNative:
             NativeBrightness.shared.write(state.id, normalized)
         case .ddc:
-            let max = state.brightnessMax > 0 ? state.brightnessMax : 100
-            _ = DDCControl.shared.write(command: .brightness, value: UInt16((normalized * Double(max)).rounded()), displayID: state.id)
+            let parts = splitBrightness(normalized)
+            // Gamma 低段：DDC 置 0，靠软件调光实现全黑与线性低亮
+            // Gamma 高段：Gamma 归一(=1)，DDC 控制背光，max 限幅 100
+            let maximum = min(max(state.brightnessMax > 0 ? state.brightnessMax : UInt16(ddcMaxLimit), 1), UInt16(ddcMaxLimit))
+            let ddcRaw = UInt16(min(max(parts.ddc * Double(maximum), 0), ddcMaxLimit).rounded())
+            _ = DDCControl.shared.write(command: .brightness, value: ddcRaw, displayID: state.id)
+            setGammaBrightness(parts.gamma, for: state.id)
         case .software:
             setGammaBrightness(normalized, for: state.id)
         }
@@ -489,7 +527,9 @@ final class DisplayControlManager: ObservableObject {
             shared.gammaOriginals[id] = (red, green, blue, count)
         }
         guard let base = shared.gammaOriginals[id] else { return }
-        let factor = Float(0.15 + 0.85 * min(max(value, 0), 1))
+        // 对齐 MonitorControl：gamma 表直接乘以归一化值，value=0 时全黑。
+        // 原来的 0.15 + 0.85*v 下限使屏幕永远无法真正变黑，也无法覆盖完整量程。
+        let factor = Float(min(max(value, 0), 1))
         let applyRed = base.red.map { $0 * factor }
         let applyGreen = base.green.map { $0 * factor }
         let applyBlue = base.blue.map { $0 * factor }

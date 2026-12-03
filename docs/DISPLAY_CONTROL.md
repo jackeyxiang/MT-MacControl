@@ -51,6 +51,7 @@ POST /api/display/mute         id=<显示器ID|all>
 
 ```
 machead displays                     # 列出显示器、控制方式与当前亮度/音量
+machead ddc                          # 诊断：打印每个外接屏的 DDC 原始 current/max（排查回读问题）
 machead brightness 2 60              # 指定显示器亮度 60%
 machead brightness all 40            # 所有显示器亮度 40%
 machead volume 2 30                  # 显示器音量 30%
@@ -69,6 +70,7 @@ CLI 直接访问 DDC/CI，不要求 MacHead 主程序正在运行。
 - `Sources/DisplayControlManager.swift`
   - 统一状态模型、稳定性 ID、持久化、软件调光、CoreAudio 系统音量、显示器热插拔重新扫描。
   - `DisplayServices` 是私有框架且部分系统无独立 dylib，使用 `dlopen` + `dlsym` 动态获取原生亮度函数，避免强链接。
+  - **混合亮度调光（对齐 MonitorControl combined brightness）**：滑块 0–50% 走 Gamma 软件调光（连续、可到全黑），50–100% 才走 DDC 硬件背光。DDC 回读归一化值经 `joinBrightness()` 反推为滑块值，低段 DDC 恒为 0 时用持久化值还原；DDC 最大值限幅 100（`DDC_MAX_DETECT_LIMIT`），Gamma 系数直接取归一化值（去掉 0.15 下限），因此滑块 0% 能真正全黑、低亮区线性灵敏。纯 DDC 硬件背光有物理下限（多数屏最低仍 15–30%），这是原先"拖到底也不黑、低段不灵敏"的根因。
 - `Sources/DisplayControlView.swift`、`WebServer.swift`、`Dashboard.html`、`main.swift`
   - 分别为菜单栏 / 偏好设置 UI、HTTP API、Web 控制台、CLI 提供入口。
 
@@ -94,10 +96,17 @@ cd MacHead
 ```bash
 ./build.sh --no-install
 ./MacHead.app/Contents/MacOS/MacHead displays     # 看类型是否 DDC/CI、亮度是否可读
+./MacHead.app/Contents/MacOS/MacHead ddc          # 关键：打印原始 current/max，确认 DDC 回读是否达标
 ./MacHead.app/Contents/MacOS/MacHead brightness <id> 55
 ./MacHead.app/Contents/MacOS/MacHead displays     # 回读是否为 55%
 ./MacHead.app/Contents/MacOS/MacHead volume <id> 30
 ```
+
+**"亮度显示 100% 却不是最亮 / 拖到底不黑 / 不灵敏"**：本版本已改为混合调光（0–50% Gamma 低亮全黑、50–100% DDC 背光），滑块 0% 应能全黑、100% 应最亮。若仍不对，先跑 `machead ddc` 看亮度原始值：
+
+- 滑块 0% 时 `brightness current` 应为 0；滑块 100% 时 `current` 应等于 `max`。
+- 若 `max` 远大于 100（如 65535），说明该屏回包异常，代码已限幅到 100，滑块应仍能覆盖全程。
+- 若 `current` 始终不随写入变化，是 DDC 写入被该屏忽略（DDC/CI 未真正开启，或走的是 HDMI/USB-C 转接），需在显示器 OSD 里开启 DDC/CI。
 
 若 `displays` 里类型是"软件"而非 DDC/CI，说明 `IOAVService` 没匹配上该显示器（EDID/序列号/IORegistry 路径评分不足）；若类型是 DDC/CI 但亮度回读失败，多半是回包格式问题，可直接用 `brightness` 写入验证是否生效。音量旁出现"显示器无音量通道，此处控制「XXX」"提示属正常降级，不代表故障 —— 拖动滑块会改变提示中那台设备的真实音量。
 
@@ -116,6 +125,7 @@ swift -e 'import CoreAudio; var a=AudioObjectPropertyAddress(mSelector:kAudioDev
 - CLI：`machead displays` 正确识别 DDC/CI 类型与亮度/音量；`machead brightness 2 35` 与 `machead brightness all 35` 写入成功并回读一致。
 - 通用二进制（arm64 + x86_64）构建通过。
 - 音量代理验证（同日 20:55）：默认输出 PHL 272P7V（transport=dprt）无 VolumeScalar；`volume all 73` 后内置扬声器音量从 0.311 → 0.73，`displays` 回读 73%，一致；测试后恢复 31%。此验证覆盖 eqMac 同类场景。
+- 混合调光验证（同日 21:10）：PHL 272P7V 滑块写入 0/25/50/75/100%，DDC 原始 current 依次为 0/0/0/50/100（max=100），符合 0–50% Gamma、50–100% DDC 的两段映射；`displays` 回读与写入值逐档一致（0/25/50/75/100%），闭环正确。新增 `machead ddc` 诊断命令可用。
 
 ## 7. 版权与致谢
 

@@ -254,6 +254,32 @@ if arguments.count > 1 {
         }
         exit(0)
 
+    } else if arg == "ddc" || arg == "--ddc" {
+        // 诊断：打印每个外接屏的 DDC 原始回读值，用于排查亮度/音量回读异常
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else {
+            print(L("未检测到显示器", "No displays detected"))
+            exit(1)
+        }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetOnlineDisplayList(count, &ids, &count) == .success else { exit(1) }
+        let external = ids.filter { CGDisplayIsBuiltin($0) == 0 }
+        if external.isEmpty {
+            print(L("未检测到外接显示器", "No external displays detected"))
+            exit(0)
+        }
+        for id in external {
+            print("Display \(id) (vendor \(CGDisplayVendorNumber(id)) / model \(CGDisplayModelNumber(id)))")
+            for command in [DisplayControlCommand.brightness, .volume, .mute, .contrast] {
+                if let values = DDCControl.shared.read(command: command, displayID: id) {
+                    print("  \(command): current=\(values.current) max=\(values.max)")
+                } else {
+                    print("  \(command): \(L("读取失败", "read failed"))")
+                }
+            }
+        }
+        exit(0)
+
     } else if arg == "brightness" || arg == "--brightness" || arg == "volume" || arg == "--volume" || arg == "mute" || arg == "--mute" {
         let command = arg.replacingOccurrences(of: "--", with: "")
         let target = arguments.count > 2 ? arguments[2] : "all"
