@@ -171,14 +171,28 @@ final class DisplayControlManager: ObservableObject {
                         // 拖动仍会真实写入显示器（很多显示器只写不读）。
                         updated[index].detail = "DDC 亮度不可读，可尝试直接写入"
                     }
-                    // 音量一律走 CoreAudio 系统输出：声音实际输出到哪台设备，就控制哪台设备。
-                    // eqMac 虚拟设备 / USB 声卡 / 内置扬声器都暴露 VolumeScalar，写它即可生效；
-                    // DDC VCP 0x62 只控制显示器自带喇叭，且大量显示器假回读，
-                    // 与用户实际听到的声音无关 —— 不能再走 DDC（eqMac 场景因此完全失效）。
-                    updated[index].volumeViaSystem = true
-                    updated[index].volume = Self.systemOutputVolume()
-                    updated[index].volumeMax = 100
-                    updated[index].isMuted = Self.systemOutputMuted()
+                    // 音量按「声音实际出口」动态选通道：
+                    // - 默认输出无 VolumeScalar（DP/HDMI 显示器直通，如 DELL P2415Q）→ 走 DDC VCP 0x62，
+                    //   这正是显示器喇叭的标准音量通道，无需 eqMac 驱动。
+                    // - 默认输出有 VolumeScalar（eqMac 虚拟设备 / USB 声卡 / 内置扬声器）→ 走 CoreAudio。
+                    // eqMac 开/关会切换默认输出，故每次 refresh 都重新判断。
+                    if Self.preferDDCVolume() {
+                        updated[index].volumeViaSystem = false
+                        if let values = DDCControl.shared.read(command: .volume, displayID: display.id), values.max > 0 {
+                            updated[index].volumeMax = values.max
+                            updated[index].volume = Double(values.current) / Double(values.max)
+                        }
+                        if let mute = DDCControl.shared.read(command: .mute, displayID: display.id) {
+                            updated[index].isMuted = mute.current == 1
+                        }
+                        updated[index].detail = "DDC/CI（显示器音量）"
+                    } else {
+                        updated[index].volumeViaSystem = true
+                        updated[index].volume = Self.systemOutputVolume()
+                        updated[index].volumeMax = 100
+                        updated[index].isMuted = Self.systemOutputMuted()
+                        updated[index].detail = "CoreAudio 系统输出"
+                    }
                 case .software:
                     updated[index].brightness = savedBrightness ?? 1
                     updated[index].brightnessMax = 100
@@ -356,11 +370,22 @@ final class DisplayControlManager: ObservableObject {
                     let fallback = Self.savedValue(.brightness, for: display.stableID)
                     states[index].brightness = Self.joinBrightness(ddc: ddcNormalized, fallback: fallback)
                 }
-                // 同 refresh：音量一律走 CoreAudio 系统输出，不走 DDC VCP 0x62
-                states[index].volumeViaSystem = true
-                states[index].volume = Self.systemOutputVolume()
-                states[index].volumeMax = 100
-                states[index].isMuted = Self.systemOutputMuted()
+                // 同 refresh：按声音实际出口动态选通道
+                if Self.preferDDCVolume() {
+                    states[index].volumeViaSystem = false
+                    if let values = DDCControl.shared.read(command: .volume, displayID: display.id), values.max > 0 {
+                        states[index].volumeMax = values.max
+                        states[index].volume = Double(values.current) / Double(values.max)
+                    }
+                    if let mute = DDCControl.shared.read(command: .mute, displayID: display.id) {
+                        states[index].isMuted = mute.current == 1
+                    }
+                } else {
+                    states[index].volumeViaSystem = true
+                    states[index].volume = Self.systemOutputVolume()
+                    states[index].volumeMax = 100
+                    states[index].isMuted = Self.systemOutputMuted()
+                }
             case .software:
                 states[index].brightness = Self.savedValue(.brightness, for: display.stableID) ?? 1
                 states[index].volume = Self.systemOutputVolume()
@@ -588,6 +613,14 @@ final class DisplayControlManager: ObservableObject {
         var writable: DarwinBoolean = false
         guard AudioObjectIsPropertySettable(device, &address, &writable) == noErr else { return false }
         return writable.boolValue
+    }
+
+    /// 声音是否走「无音量属性的 DP/HDMI 显示器直通」——此时只能靠 DDC 调该显示器的音量。
+    /// eqMac 虚拟设备 / USB 声卡 / 内置扬声器都有可写 VolumeScalar，返回 false（走 CoreAudio）。
+    private static func preferDDCVolume() -> Bool {
+        let device = defaultOutputDevice()
+        guard device != kAudioObjectUnknown else { return false }
+        return !hasVolumeScalar(device)
     }
 
     private static func transportType(_ device: AudioObjectID) -> UInt32 {

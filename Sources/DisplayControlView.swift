@@ -121,8 +121,14 @@ private struct DisplayControlRow: View {
             }
 
             if display.volumeViaSystem {
-                Text(L("⚠ 显示器无音量通道，此处控制「\(DisplayControlManager.volumeControlDeviceName())」",
-                       "Display has no volume channel; this controls \"\(DisplayControlManager.volumeControlDeviceName())\""))
+                Text(L("⚠ 声音走系统输出，此处控制「\(DisplayControlManager.volumeControlDeviceName())」",
+                       "Audio goes through system output; this controls \"\(DisplayControlManager.volumeControlDeviceName())\""))
+                    .font(.system(size: compact ? 9 : 10))
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if display.kind == .ddc {
+                Text(L("音量经 DDC 直接控制显示器喇叭（无需 eqMac 驱动）",
+                       "Volume controls the display speaker via DDC (no eqMac driver needed)"))
                     .font(.system(size: compact ? 9 : 10))
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
