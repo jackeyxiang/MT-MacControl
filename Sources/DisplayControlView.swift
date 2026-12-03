@@ -119,6 +119,13 @@ private struct DisplayControlRow: View {
                         .frame(width: 34, alignment: .trailing)
                 }
             }
+
+            if display.detail.contains("已切换为系统输出") {
+                Text(L("⚠ 音箱为系统输出，调此处改变 Mac 音量", "Speaker uses system output; this adjusts Mac volume"))
+                    .font(.system(size: compact ? 9 : 10))
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(.vertical, compact ? 2 : 4)
     }

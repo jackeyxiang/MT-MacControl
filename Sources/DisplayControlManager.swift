@@ -35,6 +35,8 @@ struct DisplayControlState: Identifiable, Equatable {
     var isMuted: Bool
     var supportsBrightness: Bool
     var supportsVolume: Bool
+    /// DDC 音量不可读时切换为系统输出（音箱接在 Mac 或显示器 USB Hub 上）
+    var volumeViaSystem: Bool
     var detail: String
 }
 
@@ -154,7 +156,8 @@ final class DisplayControlManager: ObservableObject {
                         updated[index].brightnessMax = values.max
                         updated[index].brightness = Double(values.current) / Double(values.max)
                     } else {
-                        updated[index].supportsBrightness = false
+                        // 回读失败不隐藏滑块：保留 DDC 写入能力，UI 用持久化值占位，
+                        // 拖动仍会真实写入显示器（很多显示器只写不读）。
                         updated[index].detail = "DDC 亮度不可读，可尝试直接写入"
                     }
                     if let values = DDCControl.shared.read(command: .volume, displayID: display.id), values.max > 0 {
@@ -164,7 +167,13 @@ final class DisplayControlManager: ObservableObject {
                             updated[index].isMuted = mute.current == 1
                         }
                     } else {
-                        updated[index].supportsVolume = false
+                        // 显示器无扬声器 / 不支持 DDC 音量：滑块改为控制 Mac 系统输出，
+                        // 覆盖「音箱接在显示器 USB Hub 或 Mac 上」的常见场景。
+                        updated[index].volumeViaSystem = true
+                        updated[index].volume = Self.systemOutputVolume()
+                        updated[index].volumeMax = 100
+                        updated[index].isMuted = Self.systemOutputMuted()
+                        updated[index].detail = "DDC 音量不可读，已切换为系统输出"
                     }
                 case .software:
                     updated[index].brightness = savedBrightness ?? 1
@@ -308,17 +317,18 @@ final class DisplayControlManager: ObservableObject {
                 if let values = DDCControl.shared.read(command: .brightness, displayID: display.id), values.max > 0 {
                     states[index].brightnessMax = values.max
                     states[index].brightness = Double(values.current) / Double(values.max)
-                } else {
-                    states[index].supportsBrightness = false
                 }
                 if let values = DDCControl.shared.read(command: .volume, displayID: display.id), values.max > 0 {
                     states[index].volumeMax = values.max
                     states[index].volume = Double(values.current) / Double(values.max)
+                    if let mute = DDCControl.shared.read(command: .mute, displayID: display.id) {
+                        states[index].isMuted = mute.current == 1
+                    }
                 } else {
-                    states[index].supportsVolume = false
-                }
-                if let mute = DDCControl.shared.read(command: .mute, displayID: display.id) {
-                    states[index].isMuted = mute.current == 1
+                    states[index].volumeViaSystem = true
+                    states[index].volume = Self.systemOutputVolume()
+                    states[index].volumeMax = 100
+                    states[index].isMuted = Self.systemOutputMuted()
                 }
             case .software:
                 states[index].brightness = Self.savedValue(.brightness, for: display.stableID) ?? 1
@@ -379,9 +389,13 @@ final class DisplayControlManager: ObservableObject {
         let normalized = min(max(value, 0), 1)
         switch state.kind {
         case .ddc:
-            let maximum = state.volumeMax > 0 ? state.volumeMax : 100
-            let vcp = UInt16(max(1, Int((normalized * Double(maximum)).rounded())))
-            _ = DDCControl.shared.write(command: .volume, value: vcp, displayID: state.id)
+            if state.volumeViaSystem {
+                setSystemOutputVolume(Float(normalized))
+            } else {
+                let maximum = state.volumeMax > 0 ? state.volumeMax : 100
+                let vcp = UInt16(max(1, Int((normalized * Double(maximum)).rounded())))
+                _ = DDCControl.shared.write(command: .volume, value: vcp, displayID: state.id)
+            }
         case .appleNative, .software:
             setSystemOutputVolume(Float(normalized))
         }
@@ -390,7 +404,11 @@ final class DisplayControlManager: ObservableObject {
     private static func applyMuteLocked(_ muted: Bool, to state: DisplayControlState) {
         switch state.kind {
         case .ddc:
-            _ = DDCControl.shared.write(command: .mute, value: muted ? 1 : 2, displayID: state.id)
+            if state.volumeViaSystem {
+                setSystemOutputMuted(muted)
+            } else {
+                _ = DDCControl.shared.write(command: .mute, value: muted ? 1 : 2, displayID: state.id)
+            }
         case .appleNative, .software:
             setSystemOutputMuted(muted)
         }
@@ -439,6 +457,7 @@ final class DisplayControlManager: ObservableObject {
                 isMuted: false,
                 supportsBrightness: true,
                 supportsVolume: true,
+                volumeViaSystem: false,
                 detail: native ? "DisplayServices" : (ddc ? "DDC/CI" : "Gamma")
             )
         }

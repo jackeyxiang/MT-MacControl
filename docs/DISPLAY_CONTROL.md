@@ -81,13 +81,32 @@ cd MacHead
 
 构建脚本为本功能新增 `-framework CoreDisplay`，并为适配新版 Xcode 的 SwiftUI 宏增加 `-disable-sandbox`。`DisplayServices` 不走链接器，使用运行时动态加载。
 
-## 5. 本机验证记录（2026-12-03）
+## 5. 显示器回读失败的处理与排查
+
+部分显示器（Dell P2415Q 等）DDC/CI 写入正常，但 `Get VCP Feature Reply` 的 `reply[2]/reply[3]` 不符合 MCCS 规范，导致回读失败。本版本已做两处兼容处理：
+
+- **回读校验只验 checksum**（对齐 MonitorControl 的 ARM 实现），不再强制 `reply[2]==0x02`、`reply[3]==0x00`；数值区 `max==0` 仍判为不支持。
+- **回读失败不隐藏滑块**：亮度滑块保留，拖动仍直接写入显示器；音量回读失败时自动切换为**系统输出**，`mute` 一并走 CoreAudio，滑块旁显示提示。
+
+排查步骤（在接了目标显示器的机器上）：
+
+```bash
+./build.sh --no-install
+./MacHead.app/Contents/MacOS/MacHead displays     # 看类型是否 DDC/CI、亮度是否可读
+./MacHead.app/Contents/MacOS/MacHead brightness <id> 55
+./MacHead.app/Contents/MacOS/MacHead displays     # 回读是否为 55%
+./MacHead.app/Contents/MacOS/MacHead volume <id> 30
+```
+
+若 `displays` 里类型是"软件"而非 DDC/CI，说明 `IOAVService` 没匹配上该显示器（EDID/序列号/IORegistry 路径评分不足）；若类型是 DDC/CI 但亮度回读失败，多半是回包格式问题，可直接用 `brightness` 写入验证是否生效。音量旁出现"音箱为系统输出"提示属正常降级，不代表故障。
+
+## 6. 本机验证记录（2026-12-03）
 
 - 环境：macOS 27.2.1 / Apple Silicon（iMac21,2），外接 PHL 272P7V。
 - DDC 读取：VCP 0x10 返回 current=17 / max=100（首次探针），后续读取 35%。
 - CLI：`machead displays` 正确识别 DDC/CI 类型与亮度/音量；`machead brightness 2 35` 与 `machead brightness all 35` 写入成功并回读一致。
 - 通用二进制（arm64 + x86_64）构建通过。
 
-## 6. 版权与致谢
+## 7. 版权与致谢
 
 DDC/CI 协议处理思路参考 [MonitorControl](https://github.com/MonitorControl/MonitorControl)（MIT License，Copyright © MonitorControl contributors）。MacHead 本身采用 Apache License 2.0，完整第三方归因见 `NOTICE`。

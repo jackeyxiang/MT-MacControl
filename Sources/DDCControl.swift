@@ -415,12 +415,21 @@ final class DDCControl {
                 usleep(20_000)
                 continue
             }
-            guard checksum(0x50, &reply, upTo: reply.count - 2) == reply[reply.count - 1],
-                  reply[2] == 0x02, reply[3] == 0x00 else {
+            // 对齐 MonitorControl Arm64DDC.performDDCCommunication：只校验 checksum。
+            // 部分显示器（如 Dell P2415Q）的 Get VCP Feature Reply 在 reply[2]/reply[3]
+            // 上不严格遵循 MCCS 规范，但 checksum 与数值区有效，额外校验会误杀合法回包。
+            guard checksum(0x50, &reply, upTo: reply.count - 2) == reply[reply.count - 1] else {
                 usleep(20_000)
                 continue
             }
-            return (UInt16(reply[8]) << 8 | UInt16(reply[9]), UInt16(reply[6]) << 8 | UInt16(reply[7]))
+            // 数值区全 0 / max 为 0 视为不支持，交给上层降级处理
+            let maxValue = UInt16(reply[6]) << 8 | UInt16(reply[7])
+            let currentValue = UInt16(reply[8]) << 8 | UInt16(reply[9])
+            guard maxValue > 0 else {
+                usleep(20_000)
+                continue
+            }
+            return (currentValue, maxValue)
         }
         return nil
     }
