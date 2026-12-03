@@ -11,6 +11,11 @@ permissions:
 jobs:
   release:
     runs-on: macos-latest
+    # fork 仓库通常没有 Cloudflare secrets，映射到 env 供各步骤判断是否跳过。
+    # 无 secrets 时仍会构建 DMG 并上传到 GitHub Release，只是不发布到 R2 / 官网。
+    env:
+      CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
     steps:
       - name: Checkout 🛎️
         uses: actions/checkout@v4
@@ -132,6 +137,7 @@ jobs:
           echo "tag_name=${TAG_NAME}" >> $GITHUB_OUTPUT
 
       - name: Upload DMG to Cloudflare R2 🚀
+        if: env.CF_API_TOKEN != '' && env.CF_ACCOUNT_ID != ''
         run: |
           npm install -g wrangler
           wrangler r2 object put "headlessmac-releases/${{ steps.package.outputs.dmg_name }}" --file="${{ steps.package.outputs.dmg_name }}" --content-type="application/x-apple-diskimage" --remote
@@ -142,6 +148,7 @@ jobs:
 
       - name: Update appcast.json (User Release Notes) 📝
         id: appcast
+        if: env.CF_API_TOKEN != '' && env.CF_ACCOUNT_ID != ''
         run: |
           TAG_NAME="${{ steps.package.outputs.tag_name }}"
           
@@ -233,6 +240,7 @@ jobs:
           echo "Successfully updated appcast.json, website/index.html, and website/en/index.html"
 
       - name: Commit and Push appcast.json 💾
+        if: env.CF_API_TOKEN != '' && env.CF_ACCOUNT_ID != ''
         run: |
           TAG_NAME="${{ steps.package.outputs.tag_name }}"
           git config --global user.name "github-actions[bot]"
@@ -242,6 +250,7 @@ jobs:
           git push origin HEAD:main
 
       - name: Deploy Updated Website & appcast.json to Cloudflare Pages 🌐
+        if: env.CF_API_TOKEN != '' && env.CF_ACCOUNT_ID != ''
         run: |
           cd website
           npm ci
