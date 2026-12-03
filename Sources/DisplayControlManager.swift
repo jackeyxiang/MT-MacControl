@@ -410,7 +410,12 @@ final class DisplayControlManager: ObservableObject {
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
         guard CGGetOnlineDisplayList(count, &ids, &count) == .success else { return [] }
 
-        return ids.compactMap { id in
+        // 虚拟屏（含纯无头模式下由 MacHead 创建的 CGVirtualDisplay）没有物理面板，
+        // DDC / Gamma 调节均无实际意义。仅从亮度音量控制列表中排除，
+        // 不影响无头模式的虚拟屏创建与保活逻辑。
+        let physicalIDs = ids.filter { !DisplayManager.isVirtualDisplay($0) }
+
+        return physicalIDs.compactMap { id in
             let isBuiltIn = CGDisplayIsBuiltin(id) != 0
             let isVirtual = DisplayManager.isVirtualDisplay(id)
             let name = displayName(for: id, isBuiltIn: isBuiltIn)

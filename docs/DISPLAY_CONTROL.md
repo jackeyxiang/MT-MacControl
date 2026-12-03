@@ -9,9 +9,12 @@
 | Apple Silicon 外接屏 | ✅ 硬件 | ✅ 硬件（显示器扬声器） | IOAVService + IORegistry 匹配（DDC/CI） |
 | Intel Mac 外接屏 | ✅ 硬件 | ✅ 硬件 | IOKit IOI2CInterface（DDC/CI） |
 | 内置屏 / Apple 显示器 | ✅ 原生 | ✅ 系统输出 | DisplayServices（dlsym）+ CoreAudio |
-| 不支持 DDC 的外接屏 / 虚拟屏 | ⚠️ Gamma 软件调光 | ✅ 系统输出 | CGSetDisplayTransferByTable + CoreAudio |
+| 不支持 DDC 的外接屏 | ⚠️ Gamma 软件调光 | ✅ 系统输出 | CGSetDisplayTransferByTable + CoreAudio |
+| 虚拟屏（含无头模式占位屏） | — 不显示 | — 不显示 | 已从控制列表排除 |
 
 限制：
+
+- 虚拟屏（例如纯无头模式下 MacHead 创建的 `MacHead Virtual Display`）没有物理面板，亮度 / Gamma 与 DDC 调节均无实际意义，已从菜单栏、偏好设置、Web 控制台和 CLI 的显示器列表中统一排除。该过滤仅作用于控制 UI，不影响无头模式的虚拟屏创建与保活。
 
 - DDC/CI 需要显示器本身支持并在 OSD 菜单中开启；部分 HDMI 口（特别是 M1/M2 Mac 的内置 HDMI）不支持 DDC，需改用 USB-C / DisplayPort。
 - 音量控制针对**显示器自己的扬声器**。如果显示器没有音箱，DDC 音量值可能始终为 0；此时可用系统输出音量。
