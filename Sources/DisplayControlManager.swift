@@ -160,7 +160,10 @@ final class DisplayControlManager: ObservableObject {
                         // 拖动仍会真实写入显示器（很多显示器只写不读）。
                         updated[index].detail = "DDC 亮度不可读，可尝试直接写入"
                     }
-                    if let values = DDCControl.shared.read(command: .volume, displayID: display.id), values.max > 0 {
+                    // 只有当默认音频输出设备本身带音量属性时，DDC 音量才对应用户听到的声音；
+                    // DP/HDMI 显示器没有音量属性时，即使 DDC 回包合法也应切系统输出。
+                    if Self.hasVolumeScalar(Self.defaultOutputDevice()),
+                       let values = DDCControl.shared.read(command: .volume, displayID: display.id), values.max > 0 {
                         updated[index].volumeMax = values.max
                         updated[index].volume = Double(values.current) / Double(values.max)
                         if let mute = DDCControl.shared.read(command: .mute, displayID: display.id) {
@@ -318,7 +321,8 @@ final class DisplayControlManager: ObservableObject {
                     states[index].brightnessMax = values.max
                     states[index].brightness = Double(values.current) / Double(values.max)
                 }
-                if let values = DDCControl.shared.read(command: .volume, displayID: display.id), values.max > 0 {
+                if Self.hasVolumeScalar(Self.defaultOutputDevice()),
+                   let values = DDCControl.shared.read(command: .volume, displayID: display.id), values.max > 0 {
                     states[index].volumeMax = values.max
                     states[index].volume = Double(values.current) / Double(values.max)
                     if let mute = DDCControl.shared.read(command: .mute, displayID: display.id) {
@@ -508,6 +512,71 @@ final class DisplayControlManager: ObservableObject {
         return device
     }
 
+    /// 判断设备是否暴露可写的主音量标量。
+    /// DisplayPort / HDMI 显示器（transport=dprt/hdmi）通常没有该属性，
+    /// 系统音量和 eqMac 都无法直接调它 —— 这是显示器音箱音量失效的根因。
+    private static func hasVolumeScalar(_ device: AudioObjectID) -> Bool {
+        guard device != kAudioObjectUnknown else { return false }
+        var address = volumeAddress(element: kAudioObjectPropertyElementMain)
+        var writable: DarwinBoolean = false
+        guard AudioObjectIsPropertySettable(device, &address, &writable) == noErr else { return false }
+        return writable.boolValue
+    }
+
+    private static func transportType(_ device: AudioObjectID) -> UInt32 {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var value: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &value) == noErr else { return 0 }
+        return value
+    }
+
+    /// 选择真正能调音量的设备：默认设备若无音量属性（DP/HDMI 显示器），
+    /// 回退到内置扬声器，再回退到任意可写音量的设备（含 eqMac/虚拟声卡）。
+    private static func volumeControlDevice() -> AudioObjectID {
+        let fallback = defaultOutputDevice()
+        if hasVolumeScalar(fallback) { return fallback }
+
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size) == noErr else {
+            return fallback
+        }
+        var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &ids) == noErr else {
+            return fallback
+        }
+
+        let capable = ids.filter { hasVolumeScalar($0) }
+        // 'bltn' = built-in，优先用内置扬声器作为音量代理
+        if let builtIn = capable.first(where: { transportType($0) == 0x626C746E }) { return builtIn }
+        return capable.first ?? fallback
+    }
+
+    /// 供 UI 提示当前音量实际控制哪台设备
+    static func volumeControlDeviceName() -> String {
+        let device = volumeControlDevice()
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioObjectPropertyName,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var nameRef: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &nameRef) == noErr, let nameRef else {
+            return L("系统输出", "System output")
+        }
+        return nameRef.takeRetainedValue() as String
+    }
+
     private static func volumeAddress(element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain) -> AudioObjectPropertyAddress {
         AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyVolumeScalar,
@@ -517,7 +586,7 @@ final class DisplayControlManager: ObservableObject {
     }
 
     private static func systemOutputVolume() -> Double {
-        let device = defaultOutputDevice()
+        let device = volumeControlDevice()
         guard device != kAudioObjectUnknown else { return 0 }
         for element in [kAudioObjectPropertyElementMain, 1] {
             var address = volumeAddress(element: element)
@@ -531,7 +600,7 @@ final class DisplayControlManager: ObservableObject {
     }
 
     private static func setSystemOutputVolume(_ value: Float) {
-        let device = defaultOutputDevice()
+        let device = volumeControlDevice()
         guard device != kAudioObjectUnknown else { return }
         let clamped = min(max(value, 0), 1)
         for element in [kAudioObjectPropertyElementMain, 1] {
@@ -544,7 +613,7 @@ final class DisplayControlManager: ObservableObject {
     }
 
     private static func systemOutputMuted() -> Bool {
-        let device = defaultOutputDevice()
+        let device = volumeControlDevice()
         guard device != kAudioObjectUnknown else { return false }
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyMute,
@@ -558,7 +627,7 @@ final class DisplayControlManager: ObservableObject {
     }
 
     private static func setSystemOutputMuted(_ muted: Bool) {
-        let device = defaultOutputDevice()
+        let device = volumeControlDevice()
         guard device != kAudioObjectUnknown else { return }
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyMute,

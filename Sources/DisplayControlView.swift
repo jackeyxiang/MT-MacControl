@@ -120,8 +120,9 @@ private struct DisplayControlRow: View {
                 }
             }
 
-            if display.detail.contains("已切换为系统输出") {
-                Text(L("⚠ 音箱为系统输出，调此处改变 Mac 音量", "Speaker uses system output; this adjusts Mac volume"))
+            if display.volumeViaSystem {
+                Text(L("⚠ 显示器无音量通道，此处控制「\(DisplayControlManager.volumeControlDeviceName())」",
+                       "Display has no volume channel; this controls \"\(DisplayControlManager.volumeControlDeviceName())\""))
                     .font(.system(size: compact ? 9 : 10))
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
