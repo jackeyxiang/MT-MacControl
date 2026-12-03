@@ -4,6 +4,13 @@ on:
   push:
     tags:
       - 'v*'
+  # 允许在 Actions 页面手动触发，便于 fork 仓库验证出包
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag (e.g. v0.1.32)'
+        required: false
+        default: 'v0.1.32'
 
 permissions:
   contents: write
@@ -109,7 +116,11 @@ jobs:
 
       - name: Build Application 🔧
         run: |
-          TAG_NAME=${GITHUB_REF#refs/tags/}
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG_NAME="${{ github.event.inputs.tag_name }}"
+          else
+            TAG_NAME=${GITHUB_REF#refs/tags/}
+          fi
           VERSION=${TAG_NAME#v}
           CURRENT_BUILD=$(python3 -c "import json; print(json.load(open('website/public/appcast.json')).get('build', 1))")
           NEXT_BUILD=$((CURRENT_BUILD + 1))
@@ -121,7 +132,11 @@ jobs:
       - name: Package DMG 📦
         id: package
         run: |
-          TAG_NAME=${GITHUB_REF#refs/tags/}
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG_NAME="${{ github.event.inputs.tag_name }}"
+          else
+            TAG_NAME=${GITHUB_REF#refs/tags/}
+          fi
           DMG_NAME="MacHead-${TAG_NAME}-macos-universal.dmg"
           echo "Packaging DMG: ${DMG_NAME}..."
           
