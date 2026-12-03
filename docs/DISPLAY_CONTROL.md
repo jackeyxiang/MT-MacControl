@@ -1,0 +1,90 @@
+# MacHead 显示器亮度与音量控制
+
+在 MacHead 中新增的外接显示器控制能力：通过 DDC/CI 硬件调节显示器亮度、音量与静音，内置屏 / Apple 屏使用原生亮度接口，系统输出音量走 CoreAudio。所有入口（菜单栏、偏好设置、Web 控制台、CLI）共用同一套控制层。
+
+## 1. 功能范围
+
+| 显示器类型 | 亮度 | 音量 / 静音 | 实现方式 |
+|---|---|---|---|
+| Apple Silicon 外接屏 | ✅ 硬件 | ✅ 硬件（显示器扬声器） | IOAVService + IORegistry 匹配（DDC/CI） |
+| Intel Mac 外接屏 | ✅ 硬件 | ✅ 硬件 | IOKit IOI2CInterface（DDC/CI） |
+| 内置屏 / Apple 显示器 | ✅ 原生 | ✅ 系统输出 | DisplayServices（dlsym）+ CoreAudio |
+| 不支持 DDC 的外接屏 / 虚拟屏 | ⚠️ Gamma 软件调光 | ✅ 系统输出 | CGSetDisplayTransferByTable + CoreAudio |
+
+限制：
+
+- DDC/CI 需要显示器本身支持并在 OSD 菜单中开启；部分 HDMI 口（特别是 M1/M2 Mac 的内置 HDMI）不支持 DDC，需改用 USB-C / DisplayPort。
+- 音量控制针对**显示器自己的扬声器**。如果显示器没有音箱，DDC 音量值可能始终为 0；此时可用系统输出音量。
+- Gamma 软件调光降低的是图像亮度而非背光，可能影响色彩准确度；亮度下限限制在约 15%。
+- 亮度 / 音量值按「显示器名称 + 厂商 + 型号 + 序列号」持久化，重启后可恢复。
+
+## 2. 使用方式
+
+### 菜单栏
+
+- 左键点击菜单栏图标 → 弹出面板中的「显示器亮度与音量」区域，每台显示器各有亮度滑块、音量滑块和静音按钮。
+- 右键点击菜单栏图标 → 「显示器控制」子菜单，可对首选显示器快速 ±10% 调节。
+
+### 偏好设置
+
+「显示器与状态」页签 → 「显示器亮度与音量控制」：
+
+- 启用 / 关闭显示器控制
+- 启动时恢复上次设置
+- 与菜单栏相同的实时滑块
+
+### Web 控制台（需先在偏好设置中启用 Web 服务）
+
+```
+GET  /api/displays
+POST /api/display/brightness   id=<显示器ID|all>&value=<0-100>
+POST /api/display/volume       id=<显示器ID|all>&value=<0-100>
+POST /api/display/mute         id=<显示器ID|all>
+```
+
+同时接受 JSON 请求体，例如 `{"id": 2, "value": 60}`。控制台首页会自动显示显示器控制卡片。
+
+### CLI
+
+```
+machead displays                     # 列出显示器、控制方式与当前亮度/音量
+machead brightness 2 60              # 指定显示器亮度 60%
+machead brightness all 40            # 所有显示器亮度 40%
+machead volume 2 30                  # 显示器音量 30%
+machead mute 2                       # 切换静音
+```
+
+CLI 直接访问 DDC/CI，不要求 MacHead 主程序正在运行。
+
+## 3. 实现要点
+
+- `Sources/DDCControl.swift`
+  - Apple Silicon：遍历 IORegistry 中的 `AppleCLCD2` / `IOMobileFramebufferShim` 获取 EDID、序列号、显示路径，与 `DCPAVServiceProxy`（Location=External）创建的 `IOAVService` 做加权匹配；通过 `IOAVServiceWriteI2C` / `IOAVServiceReadI2C` 读写 VCP 码。
+  - Intel：`CGSServiceForDisplayNumber` 或 `IOFRAMEBUFFER_CONFORMSTO` 匹配 framebuffer port，通过 `IOI2CSendRequest` 读写 DDC/CI。
+  - VCP 码：亮度 `0x10`、对比度 `0x12`、音量 `0x62`、静音 `0x8D`。
+  - 所有 I2C 操作在单一串行队列上执行，带重试与校验和验证。
+- `Sources/DisplayControlManager.swift`
+  - 统一状态模型、稳定性 ID、持久化、软件调光、CoreAudio 系统音量、显示器热插拔重新扫描。
+  - `DisplayServices` 是私有框架且部分系统无独立 dylib，使用 `dlopen` + `dlsym` 动态获取原生亮度函数，避免强链接。
+- `Sources/DisplayControlView.swift`、`WebServer.swift`、`Dashboard.html`、`main.swift`
+  - 分别为菜单栏 / 偏好设置 UI、HTTP API、Web 控制台、CLI 提供入口。
+
+## 4. 构建
+
+```bash
+cd MacHead
+./build.sh --no-install
+```
+
+构建脚本为本功能新增 `-framework CoreDisplay`，并为适配新版 Xcode 的 SwiftUI 宏增加 `-disable-sandbox`。`DisplayServices` 不走链接器，使用运行时动态加载。
+
+## 5. 本机验证记录（2026-12-03）
+
+- 环境：macOS 27.2.1 / Apple Silicon（iMac21,2），外接 PHL 272P7V。
+- DDC 读取：VCP 0x10 返回 current=17 / max=100（首次探针），后续读取 35%。
+- CLI：`machead displays` 正确识别 DDC/CI 类型与亮度/音量；`machead brightness 2 35` 与 `machead brightness all 35` 写入成功并回读一致。
+- 通用二进制（arm64 + x86_64）构建通过。
+
+## 6. 版权与致谢
+
+DDC/CI 协议处理思路参考 [MonitorControl](https://github.com/MonitorControl/MonitorControl)（MIT License，Copyright © MonitorControl contributors）。MacHead 本身采用 Apache License 2.0，完整第三方归因见 `NOTICE`。

@@ -929,6 +929,11 @@
                             </div>
                         </div>
                     </div>
+
+                    <div class="card" id="display-control-card" style="grid-column: 1 / -1; display:none;">
+                        <div class="card-title" id="display-control-title">显示器亮度与音量</div>
+                        <div id="display-control-list" style="display:flex; flex-direction:column; gap:14px;"></div>
+                    </div>
             </div>
             
             
@@ -1273,6 +1278,57 @@
                         updateUI(data);
                     } catch (err) {
                         console.error("Failed to fetch status:", err);
+                    }
+                }
+
+                // Display brightness / volume control
+                async function fetchDisplays() {
+                    try {
+                        const response = await fetch('/api/displays');
+                        const data = await response.json();
+                        const card = document.getElementById('display-control-card');
+                        const list = document.getElementById('display-control-list');
+                        if (!card || !list) return;
+                        const items = (data.displays || []).filter(d => d.supportsBrightness || d.supportsVolume);
+                        card.style.display = data.enabled && items.length ? '' : 'none';
+                        document.getElementById('display-control-title').innerText = isEn() ? 'Display Brightness & Volume' : '显示器亮度与音量';
+                        list.innerHTML = items.map(d => {
+                            const kind = d.kind === 'ddc' ? (isEn() ? 'DDC/CI' : 'DDC/CI 硬件') : (d.kind === 'appleNative' ? (isEn() ? 'Native' : '原生') : (isEn() ? 'Software' : '软件调光'));
+                            const brightness = d.supportsBrightness ? `
+                                <div style="display:flex; align-items:center; gap:10px;">
+                                    <span style="width:52px; color:var(--text-secondary); font-size:12px;">${isEn() ? 'Brightness' : '亮度'}</span>
+                                    <input type="range" min="0" max="100" value="${d.brightness}" onchange="setDisplayControl('brightness', '${d.id}', this.value)" style="flex:1;">
+                                    <span style="width:38px; text-align:right; font-family:var(--font-mono); font-size:12px;">${d.brightness}%</span>
+                                </div>` : '';
+                            const volume = d.supportsVolume ? `
+                                <div style="display:flex; align-items:center; gap:10px;">
+                                    <span style="width:52px; color:var(--text-secondary); font-size:12px;">${isEn() ? 'Volume' : '音量'}</span>
+                                    <input type="range" min="0" max="100" value="${d.volume}" onchange="setDisplayControl('volume', '${d.id}', this.value)" style="flex:1;">
+                                    <span style="width:38px; text-align:right; font-family:var(--font-mono); font-size:12px;">${d.volume}%</span>
+                                    <button onclick="setDisplayControl('mute', '${d.id}', 0)" style="background:none; border:none; color:var(--text-primary); cursor:pointer; font-size:14px;">${d.muted ? '🔇' : '🔊'}</button>
+                                </div>` : '';
+                            return `<div style="padding:4px 0;">
+                                <div style="font-size:13px; font-weight:600; margin-bottom:6px;">${d.name} <span style="font-size:11px; color:var(--text-secondary); font-weight:400;">${kind}</span></div>
+                                ${brightness}${volume}
+                            </div>`;
+                        }).join('');
+                    } catch (err) {
+                        console.error("Failed to fetch displays:", err);
+                    }
+                }
+
+                async function setDisplayControl(kind, id, value) {
+                    try {
+                        const body = kind === 'mute' ? `id=${encodeURIComponent(id)}` : `id=${encodeURIComponent(id)}&value=${encodeURIComponent(value)}`;
+                        const response = await fetch('/api/display/' + kind, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                            body: body
+                        });
+                        await response.json();
+                        await fetchDisplays();
+                    } catch (err) {
+                        console.error("Failed to set display control:", err);
                     }
                 }
 
@@ -1864,6 +1920,7 @@
                 
 
                 fetchStatus();
+                fetchDisplays();
                 // Prime peaks UI immediately
                 updatePeakUI('cpu');
                 updatePeakUI('ram');

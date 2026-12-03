@@ -173,6 +173,13 @@ struct StatusPopoverView: View {
                 )
             }
 
+            // MARK: - Display Brightness & Volume
+            if UserDefaults.standard.bool(forKey: "DisplayControlEnabled") {
+                Divider()
+
+                DisplayControlPanel(compact: true)
+            }
+
             // MARK: - Web Server & Quick Access Banner
             if UserDefaults.standard.bool(forKey: "EnableWebServer") {
                 HStack {

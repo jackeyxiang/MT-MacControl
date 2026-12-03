@@ -237,6 +237,39 @@ if arguments.count > 1 {
         print(L("合盖防休眠: 未启用", "Sleep Prevention: DISABLED"))
         exit(0)
 
+    } else if arg == "displays" || arg == "--displays" {
+        guard UserDefaults.standard.object(forKey: "DisplayControlEnabled") as? Bool ?? true else {
+            print(L("显示器控制未启用", "Display control is disabled"))
+            exit(1)
+        }
+        let manager = DisplayControlManager.shared
+        manager.loadSnapshot()
+        if manager.displays.isEmpty {
+            print(L("未检测到显示器", "No displays detected"))
+            exit(1)
+        }
+        for display in manager.displays {
+            let kind = display.kind == .ddc ? "DDC/CI" : (display.kind == .appleNative ? L("原生", "Native") : L("软件", "Software"))
+            print("\(display.id) | \(display.name) | \(kind) | \(L("亮度", "Brightness")) \(Int((display.brightness * 100).rounded()))% | \(L("音量", "Volume")) \(Int((display.volume * 100).rounded()))% | \(display.isMuted ? L("静音", "Muted") : L("正常", "Normal"))")
+        }
+        exit(0)
+
+    } else if arg == "brightness" || arg == "--brightness" || arg == "volume" || arg == "--volume" || arg == "mute" || arg == "--mute" {
+        let command = arg.replacingOccurrences(of: "--", with: "")
+        let target = arguments.count > 2 ? arguments[2] : "all"
+        let value = arguments.count > 3 ? Int(arguments[3]) : nil
+        if command != "mute" && (value == nil || value! < 0 || value! > 100) {
+            print(L("用法: machead \(command) <显示器ID|all> <0-100>", "Usage: machead \(command) <displayID|all> <0-100>"))
+            exit(1)
+        }
+        let manager = DisplayControlManager.shared
+        manager.loadSnapshot()
+        let ok = manager.applyAndWait(command: command, target: target, percent: value)
+        print(ok
+              ? L("已设置 \(command): \(target)\(value.map { " \($0)%" } ?? "")", "Set \(command): \(target)\(value.map { " \($0)%" } ?? "")")
+              : L("设置失败：未找到显示器或命令无效", "Failed: display not found or invalid command"))
+        exit(ok ? 0 : 1)
+
     } else if arg == "--test" {
         HeadlessModeController.runTests()
         exit(0)
@@ -276,6 +309,10 @@ if arguments.count > 1 {
         print(L("  disable, -d, --disable       退出无头模式 (恢复内置屏幕显示)", "  disable, -d, --disable       Disable Headless Mode (restore built-in display)"))
         print(L("  sleep prevent                开启合盖与空闲防休眠电源断言", "  sleep prevent                Acquire power assertion to prevent idle & clamshell sleep"))
         print(L("  sleep allow                  释放防休眠电源断言", "  sleep allow                  Release sleep prevention power assertion"))
+        print(L("  displays                     列出显示器及亮度/音量状态", "  displays                     List displays with brightness/volume state"))
+        print(L("  brightness <id|all> <0-100>  设置显示器亮度", "  brightness <id|all> <0-100>  Set display brightness"))
+        print(L("  volume <id|all> <0-100>      设置显示器音量", "  volume <id|all> <0-100>      Set display volume"))
+        print(L("  mute <id|all>                切换显示器静音", "  mute <id|all>                Toggle display mute"))
         print(L("  --test                       运行 HeadlessModeController 单元测试", "  --test                       Run unit tests for HeadlessModeController"))
         print(L("  help, -h, --help             显示此帮助信息", "  help, -h, --help             Show this help message"))
         exit(0)

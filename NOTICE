@@ -41,3 +41,14 @@ MacHead 在构建期（CI）下载并在运行时按需集成以下第三方工�
 
 以上各组件仅以未修改的二进制形式于构建期从官方发布渠道获取，
 MacHead 对其不作任何修改与再授权主张。
+
+======================================================================
+
+显示器控制功能（DDC/CI）的实现思路与关键协议处理参考了 MonitorControl：
+  MonitorControl
+  Copyright © MonitorControl. @JoniVR, @theOneyouseek, @waydabber and others
+  许可证：MIT License
+  https://github.com/MonitorControl/MonitorControl
+
+相关代码位于 Sources/DDCControl.swift、Sources/DisplayControlManager.swift，
+已按 MacHead 需要精简重写，不使用其第三方依赖，不捆绑其二进制产物。

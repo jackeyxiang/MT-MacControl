@@ -57,3 +57,19 @@ NS_ASSUME_NONNULL_BEGIN
 @end
 
 NS_ASSUME_NONNULL_END
+
+// ---------------------------------------------------------------------------
+// 显示器控制（DDC/CI + Apple 原生亮度）私有 API 声明
+// 参考 MonitorControl (MIT License, https://github.com/MonitorControl/MonitorControl)
+// 全部使用弱符号导入，老版本 macOS 缺失符号时不会导致启动崩溃。
+// ---------------------------------------------------------------------------
+
+#import <IOKit/i2c/IOI2CInterface.h>
+
+typedef CFTypeRef IOAVService;
+extern IOAVService IOAVServiceCreate(CFAllocatorRef allocator) __attribute__((weak_import));
+extern IOAVService IOAVServiceCreateWithService(CFAllocatorRef allocator, io_service_t service) __attribute__((weak_import));
+extern IOReturn IOAVServiceReadI2C(IOAVService service, uint32_t chipAddress, uint32_t offset, void* outputBuffer, uint32_t outputBufferSize) __attribute__((weak_import));
+extern IOReturn IOAVServiceWriteI2C(IOAVService service, uint32_t chipAddress, uint32_t dataAddress, void* inputBuffer, uint32_t inputBufferSize) __attribute__((weak_import));
+
+extern CFDictionaryRef CoreDisplay_DisplayCreateInfoDictionary(CGDirectDisplayID display) __attribute__((weak_import));

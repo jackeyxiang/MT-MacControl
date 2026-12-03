@@ -177,6 +177,16 @@ final class WebServer {
         return nil
     }
 
+    /// 显示器控制接口同时兼容 form-urlencoded 与 JSON 请求体
+    private func displayParameter(named name: String, from body: String) -> String? {
+        if let value = extractParameter(named: name, from: body) { return value }
+        guard let data = body.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let value = object[name] else { return nil }
+        if let number = value as? NSNumber { return number.stringValue }
+        return value as? String
+    }
+
     private func extractPassword(from body: String) -> String? {
         return extractParameter(named: "password", from: body)
     }
@@ -370,6 +380,30 @@ final class WebServer {
                     BatteryManager.shared.customLimitThreshold = max(50, min(90, intVal))
                 }
                 self.sendResponse(json: self.getStatusJSON(), connection: connection)
+            }
+        } else if method == "GET" && path == "/api/displays" {
+            let payload = DisplayControlManager.shared.jsonArray()
+            let enabled = UserDefaults.standard.bool(forKey: "DisplayControlEnabled")
+            sendResponse(json: "{\"enabled\":\(enabled),\"displays\":\(payload)}", connection: connection)
+        } else if method == "POST" && path == "/api/display/brightness" {
+            DispatchQueue.main.async {
+                let target = self.displayParameter(named: "id", from: bodyPart) ?? "all"
+                let value = Int(self.displayParameter(named: "value", from: bodyPart) ?? "0") ?? 0
+                let ok = DisplayControlManager.shared.apply(command: "brightness", target: target, percent: min(max(value, 0), 100))
+                self.sendResponse(json: "{\"ok\":\(ok),\"displays\":\(DisplayControlManager.shared.jsonArray())}", connection: connection)
+            }
+        } else if method == "POST" && path == "/api/display/volume" {
+            DispatchQueue.main.async {
+                let target = self.displayParameter(named: "id", from: bodyPart) ?? "all"
+                let value = Int(self.displayParameter(named: "value", from: bodyPart) ?? "0") ?? 0
+                let ok = DisplayControlManager.shared.apply(command: "volume", target: target, percent: min(max(value, 0), 100))
+                self.sendResponse(json: "{\"ok\":\(ok),\"displays\":\(DisplayControlManager.shared.jsonArray())}", connection: connection)
+            }
+        } else if method == "POST" && path == "/api/display/mute" {
+            DispatchQueue.main.async {
+                let target = self.displayParameter(named: "id", from: bodyPart) ?? "all"
+                let ok = DisplayControlManager.shared.apply(command: "mute", target: target)
+                self.sendResponse(json: "{\"ok\":\(ok),\"displays\":\(DisplayControlManager.shared.jsonArray())}", connection: connection)
             }
         } else {
             sendResponse(statusCode: 404, statusText: "Not Found", content: "Page Not Found".data(using: .utf8)!, contentType: "text/plain", connection: connection)

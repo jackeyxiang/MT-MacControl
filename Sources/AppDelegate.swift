@@ -24,6 +24,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             "EnableBatteryProtection": true,
             "BatteryThreshold": 20,
             "MuteMicrophoneInHeadlessMode": false,
+            "DisplayControlEnabled": true,
+            "DisplayControlRestoreOnLaunch": true,
             "EnableWebServer": false,
             "WebServerPort": 8080,
             "DisableKeyboardAndTrackpadInHeadlessMode": false,
@@ -88,6 +90,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         // Pre-cache built-in display ID when available
         _ = DisplayManager.shared.builtInDisplayID
+
+        // Start display brightness / volume control (DDC/CI + native + gamma fallback)
+        DisplayControlManager.shared.start()
 
         // Start monitoring display plug/unplug events globally
         controller.registerDisplayCallback()
@@ -243,6 +248,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
+        let displayMenu = NSMenu()
+        let brightnessUp = NSMenuItem(title: L("亮度 +10%", "Brightness +10%"), action: #selector(displayBrightnessUp), keyEquivalent: "")
+        brightnessUp.target = self
+        let brightnessDown = NSMenuItem(title: L("亮度 -10%", "Brightness -10%"), action: #selector(displayBrightnessDown), keyEquivalent: "")
+        brightnessDown.target = self
+        let volumeUp = NSMenuItem(title: L("音量 +10%", "Volume +10%"), action: #selector(displayVolumeUp), keyEquivalent: "")
+        volumeUp.target = self
+        let volumeDown = NSMenuItem(title: L("音量 -10%", "Volume -10%"), action: #selector(displayVolumeDown), keyEquivalent: "")
+        volumeDown.target = self
+        [brightnessUp, brightnessDown, volumeUp, volumeDown].forEach { displayMenu.addItem($0) }
+        let displayItem = NSMenuItem(title: L("显示器控制", "Display Control"), action: nil, keyEquivalent: "")
+        displayItem.submenu = displayMenu
+        menu.addItem(displayItem)
+
+        menu.addItem(NSMenuItem.separator())
+
         let preferencesItem = NSMenuItem(
             title: L("偏好设置...", "Settings..."),
             action: #selector(openPreferences),
@@ -279,6 +300,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else {
             controller.enableHeadlessMode()
         }
+    }
+
+    /// 右键菜单快速操作目标：优先外接显示器，其次第一台可用显示器
+    private var quickDisplayID: CGDirectDisplayID? {
+        let displays = DisplayControlManager.shared.displays
+        return (displays.first(where: { !$0.isBuiltIn }) ?? displays.first)?.id
+    }
+
+    @objc private func displayBrightnessUp() {
+        guard let id = quickDisplayID else { return }
+        DisplayControlManager.shared.stepBrightness(0.1, for: id)
+    }
+
+    @objc private func displayBrightnessDown() {
+        guard let id = quickDisplayID else { return }
+        DisplayControlManager.shared.stepBrightness(-0.1, for: id)
+    }
+
+    @objc private func displayVolumeUp() {
+        guard let id = quickDisplayID else { return }
+        DisplayControlManager.shared.stepVolume(0.1, for: id)
+    }
+
+    @objc private func displayVolumeDown() {
+        guard let id = quickDisplayID else { return }
+        DisplayControlManager.shared.stepVolume(-0.1, for: id)
     }
 
     @objc private func checkForUpdatesMenuAction() {
@@ -393,6 +440,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         IntegrationManager.shared.stopAllServices()
         WebServer.shared.stop()
+        DisplayControlManager.shared.stop()
         if controller.isHeadlessModeEnabled {
             controller.disableHeadlessMode()
         }

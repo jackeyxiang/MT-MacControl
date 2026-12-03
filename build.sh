@@ -27,6 +27,7 @@ swiftc \
   -target arm64-apple-macos12.0 \
   -sdk "${SDK_PATH}" \
   -O \
+  -disable-sandbox \
   -import-objc-header Sources/VirtualDisplayBridge.h \
   -o "${MACOS_DIR}/${APP_NAME}_arm64" \
   -framework SwiftUI \
@@ -34,6 +35,7 @@ swiftc \
   -framework IOKit \
   -framework CoreGraphics \
   -framework CoreAudio \
+  -framework CoreDisplay \
   Sources/*.swift
 
 # Compile for Intel (x86_64)
@@ -42,6 +44,7 @@ swiftc \
   -target x86_64-apple-macos12.0 \
   -sdk "${SDK_PATH}" \
   -O \
+  -disable-sandbox \
   -import-objc-header Sources/VirtualDisplayBridge.h \
   -o "${MACOS_DIR}/${APP_NAME}_x86_64" \
   -framework SwiftUI \
@@ -49,6 +52,7 @@ swiftc \
   -framework IOKit \
   -framework CoreGraphics \
   -framework CoreAudio \
+  -framework CoreDisplay \
   Sources/*.swift
 
 # Combine into a Universal Binary via lipo

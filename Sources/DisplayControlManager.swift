@@ -1,0 +1,566 @@
+//  DisplayControlManager.swift
+//  MacHead - 显示器亮度 / 音量统一控制层
+//
+//  外接屏：DDC/CI 硬件亮度、音量、静音（不支持时降级为 Gamma 软件调光）
+//  内屏 / Apple 屏：DisplayServices 原生亮度 + 系统输出音量
+//  所有设置按显示器持久化，可在菜单栏、偏好设置、Web 控制台与 CLI 中使用。
+
+import Foundation
+import CoreGraphics
+import CoreAudio
+import SwiftUI
+import os.log
+
+extension Notification.Name {
+    static let displayControlStateChanged = Notification.Name("com.waffle.MacHead.displayControlStateChanged")
+}
+
+enum DisplayControlKind: String {
+    case appleNative
+    case ddc
+    case software
+}
+
+struct DisplayControlState: Identifiable, Equatable {
+    let id: CGDirectDisplayID
+    let stableID: String
+    let name: String
+    let kind: DisplayControlKind
+    let isBuiltIn: Bool
+    let isVirtual: Bool
+    var brightness: Double
+    var brightnessMax: UInt16
+    var volume: Double
+    var volumeMax: UInt16
+    var isMuted: Bool
+    var supportsBrightness: Bool
+    var supportsVolume: Bool
+    var detail: String
+}
+
+/// DisplayServices 是私有框架，且部分系统里没有独立的 dylib 文件。
+/// 使用 dlopen + dlsym 动态获取原生亮度函数，避免强链接依赖。
+private final class NativeBrightness {
+    static let shared = NativeBrightness()
+
+    private typealias GetFunction = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>?) -> Int32
+    private typealias SetFunction = @convention(c) (CGDirectDisplayID, Float) -> Int32
+
+    private let getter: GetFunction?
+    private let setter: SetFunction?
+
+    private init() {
+        guard let handle = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY) else {
+            getter = nil
+            setter = nil
+            NSLog("MacHead DDC: 无法加载 DisplayServices 框架")
+            return
+        }
+        getter = dlsym(handle, "DisplayServicesGetBrightness").map { unsafeBitCast($0, to: GetFunction.self) }
+        setter = dlsym(handle, "DisplayServicesSetBrightness").map { unsafeBitCast($0, to: SetFunction.self) }
+    }
+
+    func read(_ displayID: CGDirectDisplayID) -> Double? {
+        guard let getter else { return nil }
+        var brightness: Float = 0
+        guard getter(displayID, &brightness) == 0 else { return nil }
+        return Double(brightness)
+    }
+
+    @discardableResult
+    func write(_ displayID: CGDirectDisplayID, _ value: Double) -> Bool {
+        guard let setter else { return false }
+        let status = setter(displayID, Float(min(max(value, 0), 1)))
+        if status != 0 { NSLog("MacHead DDC: DisplayServicesSetBrightness 失败 (%d)", status) }
+        return status == 0
+    }
+}
+
+private let displayControlReconfigCallback: CGDisplayReconfigurationCallBack = { _, flags, _ in
+    guard flags.contains([.addFlag, .removeFlag, .setModeFlag, .enabledFlag, .disabledFlag]) else { return }
+    DDCControl.shared.invalidateCache()
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+        DisplayControlManager.shared.refresh()
+    }
+}
+
+final class DisplayControlManager: ObservableObject {
+    static let shared = DisplayControlManager()
+
+    @Published private(set) var displays: [DisplayControlState] = []
+    @Published private(set) var isRefreshing = false
+
+    private let workQueue = DispatchQueue(label: "com.waffle.MacHead.displayControl", qos: .userInitiated)
+    private var gammaOriginals: [CGDirectDisplayID: (red: [CGGammaValue], green: [CGGammaValue], blue: [CGGammaValue], count: UInt32)] = [:]
+    private var callbackRegistered = false
+    private var started = false
+
+    private init() {}
+
+    // MARK: - 生命周期
+
+    func start() {
+        guard !started else { return }
+        started = true
+        if !callbackRegistered {
+            CGDisplayRegisterReconfigurationCallback(displayControlReconfigCallback, nil)
+            callbackRegistered = true
+        }
+        refresh(restoreSaved: true)
+    }
+
+    func stop() {
+        if callbackRegistered {
+            CGDisplayRemoveReconfigurationCallback(displayControlReconfigCallback, nil)
+            callbackRegistered = false
+        }
+        started = false
+    }
+
+    /// 重新枚举显示器并读取当前亮度 / 音量
+    func refresh(restoreSaved: Bool = false) {
+        guard UserDefaults.standard.bool(forKey: "DisplayControlEnabled") else {
+            DispatchQueue.main.async { self.displays = [] }
+            return
+        }
+
+        let shells = Self.buildShells()
+        DispatchQueue.main.async {
+            self.displays = shells
+            self.isRefreshing = true
+        }
+
+        workQueue.async {
+            var updated = shells
+            for index in updated.indices {
+                let display = updated[index]
+                let savedBrightness = Self.savedValue(.brightness, for: display.stableID)
+                let savedVolume = Self.savedValue(.volume, for: display.stableID)
+                let savedMute = UserDefaults.standard.object(forKey: Self.key(.mute, for: display.stableID)) as? Bool
+
+                switch display.kind {
+                case .appleNative:
+                    if let brightness = NativeBrightness.shared.read(display.id) {
+                        updated[index].brightness = brightness
+                    }
+                    updated[index].volume = Self.systemOutputVolume()
+                    updated[index].volumeMax = 100
+                    updated[index].isMuted = Self.systemOutputMuted()
+                    updated[index].brightnessMax = 100
+                    updated[index].detail = "DisplayServices + CoreAudio"
+                case .ddc:
+                    updated[index].detail = "DDC/CI"
+                    if let values = DDCControl.shared.read(command: .brightness, displayID: display.id), values.max > 0 {
+                        updated[index].brightnessMax = values.max
+                        updated[index].brightness = Double(values.current) / Double(values.max)
+                    } else {
+                        updated[index].supportsBrightness = false
+                        updated[index].detail = "DDC 亮度不可读，可尝试直接写入"
+                    }
+                    if let values = DDCControl.shared.read(command: .volume, displayID: display.id), values.max > 0 {
+                        updated[index].volumeMax = values.max
+                        updated[index].volume = Double(values.current) / Double(values.max)
+                        if let mute = DDCControl.shared.read(command: .mute, displayID: display.id) {
+                            updated[index].isMuted = mute.current == 1
+                        }
+                    } else {
+                        updated[index].supportsVolume = false
+                    }
+                case .software:
+                    updated[index].brightness = savedBrightness ?? 1
+                    updated[index].brightnessMax = 100
+                    updated[index].volume = Self.systemOutputVolume()
+                    updated[index].volumeMax = 100
+                    updated[index].isMuted = Self.systemOutputMuted()
+                    updated[index].detail = "Gamma 软件调光 + 系统音量"
+                }
+
+                if restoreSaved {
+                    if let target = savedBrightness { Self.applyBrightnessLocked(Double(target), to: updated[index]) }
+                    if let target = savedVolume, updated[index].supportsVolume { Self.applyVolumeLocked(Double(target), to: updated[index]) }
+                    if let muted = savedMute, updated[index].supportsVolume, muted != updated[index].isMuted {
+                        Self.applyMuteLocked(muted, to: updated[index])
+                    }
+                    if let target = savedBrightness { updated[index].brightness = target }
+                    if let target = savedVolume { updated[index].volume = target }
+                    if let muted = savedMute { updated[index].isMuted = muted }
+                }
+            }
+
+            DispatchQueue.main.async {
+                self.displays = updated
+                self.isRefreshing = false
+                NotificationCenter.default.post(name: .displayControlStateChanged, object: nil)
+            }
+        }
+    }
+
+    // MARK: - 控制接口
+
+    func setBrightness(_ value: Double, for id: CGDirectDisplayID) {
+        guard let index = displays.firstIndex(where: { $0.id == id }) else { return }
+        let state = displays[index]
+        let normalized = min(max(value, 0), 1)
+        let targetID = state.id
+        DispatchQueue.main.async {
+            // 按 id 重新定位：refresh 可能已替换数组，捕获的 index 不再可靠
+            if let current = self.displays.firstIndex(where: { $0.id == targetID }) {
+                self.displays[current].brightness = normalized
+            }
+        }
+        workQueue.async {
+            Self.applyBrightnessLocked(normalized, to: state)
+            Self.saveValue(normalized, .brightness, for: state.stableID)
+            self.publishChange()
+        }
+    }
+
+    func setVolume(_ value: Double, for id: CGDirectDisplayID) {
+        guard let index = displays.firstIndex(where: { $0.id == id }) else { return }
+        let state = displays[index]
+        let normalized = min(max(value, 0), 1)
+        let targetID = state.id
+        DispatchQueue.main.async {
+            if let current = self.displays.firstIndex(where: { $0.id == targetID }) {
+                self.displays[current].volume = normalized
+                if normalized > 0 { self.displays[current].isMuted = false }
+            }
+        }
+        workQueue.async {
+            Self.applyVolumeLocked(normalized, to: state)
+            if normalized > 0 && state.isMuted {
+                Self.applyMuteLocked(false, to: state)
+                UserDefaults.standard.set(false, forKey: Self.key(.mute, for: state.stableID))
+            }
+            Self.saveValue(normalized, .volume, for: state.stableID)
+            self.publishChange()
+        }
+    }
+
+    func toggleMute(for id: CGDirectDisplayID) {
+        guard let state = displays.firstIndex(where: { $0.id == id }).map({ displays[$0] }) else { return }
+        let muted = !state.isMuted
+        DispatchQueue.main.async {
+            if let index = self.displays.firstIndex(where: { $0.id == id }) {
+                self.displays[index].isMuted = muted
+            }
+        }
+        workQueue.async {
+            Self.applyMuteLocked(muted, to: state)
+            UserDefaults.standard.set(muted, forKey: Self.key(.mute, for: state.stableID))
+            self.publishChange()
+        }
+    }
+
+    func stepBrightness(_ delta: Double, for id: CGDirectDisplayID) {
+        guard let state = displays.first(where: { $0.id == id }) else { return }
+        setBrightness(state.brightness + delta, for: id)
+    }
+
+    func stepVolume(_ delta: Double, for id: CGDirectDisplayID) {
+        guard let state = displays.first(where: { $0.id == id }) else { return }
+        setVolume(state.volume + delta, for: id)
+    }
+
+    /// 供 Web API / CLI 使用：command = brightness|volume|mute，target = 显示器 ID 或 "all"
+    @discardableResult
+    func apply(command: String, target: String, percent: Int? = nil) -> Bool {
+        let targets: [DisplayControlState]
+        if target == "all" || target.isEmpty {
+            targets = displays
+        } else if let id = CGDirectDisplayID(target), let state = displays.first(where: { $0.id == id }) {
+            targets = [state]
+        } else if let state = displays.first(where: { $0.stableID == target }) {
+            targets = [state]
+        } else {
+            return false
+        }
+        guard !targets.isEmpty else { return false }
+
+        for state in targets {
+            switch command {
+            case "brightness":
+                guard let percent else { return false }
+                setBrightness(Double(percent) / 100.0, for: state.id)
+            case "volume":
+                guard let percent else { return false }
+                setVolume(Double(percent) / 100.0, for: state.id)
+            case "mute":
+                toggleMute(for: state.id)
+            default:
+                return false
+            }
+        }
+        return true
+    }
+
+    /// CLI 使用：同步读取显示器当前状态（不依赖 App 主进程）
+    func loadSnapshot() {
+        var states = Self.buildShells()
+        for index in states.indices {
+            let display = states[index]
+            switch display.kind {
+            case .appleNative:
+                if let brightness = NativeBrightness.shared.read(display.id) { states[index].brightness = brightness }
+                states[index].volume = Self.systemOutputVolume()
+                states[index].isMuted = Self.systemOutputMuted()
+            case .ddc:
+                if let values = DDCControl.shared.read(command: .brightness, displayID: display.id), values.max > 0 {
+                    states[index].brightnessMax = values.max
+                    states[index].brightness = Double(values.current) / Double(values.max)
+                } else {
+                    states[index].supportsBrightness = false
+                }
+                if let values = DDCControl.shared.read(command: .volume, displayID: display.id), values.max > 0 {
+                    states[index].volumeMax = values.max
+                    states[index].volume = Double(values.current) / Double(values.max)
+                } else {
+                    states[index].supportsVolume = false
+                }
+                if let mute = DDCControl.shared.read(command: .mute, displayID: display.id) {
+                    states[index].isMuted = mute.current == 1
+                }
+            case .software:
+                states[index].brightness = Self.savedValue(.brightness, for: display.stableID) ?? 1
+                states[index].volume = Self.systemOutputVolume()
+                states[index].isMuted = Self.systemOutputMuted()
+            }
+        }
+        displays = states
+    }
+
+    /// CLI 使用：等待所有写入任务结束后再退出
+    @discardableResult
+    func applyAndWait(command: String, target: String, percent: Int? = nil) -> Bool {
+        let ok = apply(command: command, target: target, percent: percent)
+        workQueue.sync { }
+        return ok
+    }
+
+    /// Web API JSON 输出
+    func jsonArray() -> String {
+        let payload = displays.map { state -> [String: Any] in
+            [
+                "id": Int(state.id),
+                "stableID": state.stableID,
+                "name": state.name,
+                "kind": state.kind.rawValue,
+                "isBuiltIn": state.isBuiltIn,
+                "isVirtual": state.isVirtual,
+                "brightness": Int((state.brightness * 100).rounded()),
+                "volume": Int((state.volume * 100).rounded()),
+                "muted": state.isMuted,
+                "supportsBrightness": state.supportsBrightness,
+                "supportsVolume": state.supportsVolume,
+                "detail": state.detail
+            ]
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: []),
+              let json = String(data: data, encoding: .utf8) else { return "[]" }
+        return json
+    }
+
+    // MARK: - 底层执行（workQueue）
+
+    private static func applyBrightnessLocked(_ value: Double, to state: DisplayControlState) {
+        let normalized = min(max(value, 0), 1)
+        switch state.kind {
+        case .appleNative:
+            NativeBrightness.shared.write(state.id, normalized)
+        case .ddc:
+            let max = state.brightnessMax > 0 ? state.brightnessMax : 100
+            _ = DDCControl.shared.write(command: .brightness, value: UInt16((normalized * Double(max)).rounded()), displayID: state.id)
+        case .software:
+            setGammaBrightness(normalized, for: state.id)
+        }
+    }
+
+    private static func applyVolumeLocked(_ value: Double, to state: DisplayControlState) {
+        let normalized = min(max(value, 0), 1)
+        switch state.kind {
+        case .ddc:
+            let maximum = state.volumeMax > 0 ? state.volumeMax : 100
+            let vcp = UInt16(max(1, Int((normalized * Double(maximum)).rounded())))
+            _ = DDCControl.shared.write(command: .volume, value: vcp, displayID: state.id)
+        case .appleNative, .software:
+            setSystemOutputVolume(Float(normalized))
+        }
+    }
+
+    private static func applyMuteLocked(_ muted: Bool, to state: DisplayControlState) {
+        switch state.kind {
+        case .ddc:
+            _ = DDCControl.shared.write(command: .mute, value: muted ? 1 : 2, displayID: state.id)
+        case .appleNative, .software:
+            setSystemOutputMuted(muted)
+        }
+    }
+
+    private func publishChange() {
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .displayControlStateChanged, object: nil)
+        }
+    }
+
+    // MARK: - 显示器枚举与命名
+
+    private static func buildShells() -> [DisplayControlState] {
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(0, nil, &count) == .success else { return [] }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetOnlineDisplayList(count, &ids, &count) == .success else { return [] }
+
+        return ids.compactMap { id in
+            let isBuiltIn = CGDisplayIsBuiltin(id) != 0
+            let isVirtual = DisplayManager.isVirtualDisplay(id)
+            let name = displayName(for: id, isBuiltIn: isBuiltIn)
+            let vendor = CGDisplayVendorNumber(id)
+            let isApple = vendor == 0x05AC
+            let native = (isBuiltIn || isApple) && !isVirtual
+            let ddc = !native && !isVirtual && DDCControl.shared.isAvailable(for: id)
+
+            let kind: DisplayControlKind = native ? .appleNative : (ddc ? .ddc : .software)
+            return DisplayControlState(
+                id: id,
+                stableID: "\(name)-\(vendor)-\(CGDisplayModelNumber(id))-\(CGDisplaySerialNumber(id))",
+                name: name,
+                kind: kind,
+                isBuiltIn: isBuiltIn,
+                isVirtual: isVirtual,
+                brightness: 1,
+                brightnessMax: 100,
+                volume: 0,
+                volumeMax: 100,
+                isMuted: false,
+                supportsBrightness: true,
+                supportsVolume: true,
+                detail: native ? "DisplayServices" : (ddc ? "DDC/CI" : "Gamma")
+            )
+        }
+    }
+
+    private static func displayName(for id: CGDirectDisplayID, isBuiltIn: Bool) -> String {
+        if let info = CoreDisplay_DisplayCreateInfoDictionary(id)?.takeRetainedValue() as? NSDictionary,
+           let names = info["DisplayProductName"] as? [String: String] {
+            let preferred = Locale.current.identifier
+            return names[preferred] ?? names["en_US"] ?? names["zh_CN"] ?? names.first?.value ?? "Display \(id)"
+        }
+        return isBuiltIn ? "Built-in Display" : "Display \(id)"
+    }
+
+    // MARK: - Gamma 软件调光
+
+    private static func setGammaBrightness(_ value: Double, for id: CGDirectDisplayID) {
+        var count: UInt32 = 0
+        var red = [CGGammaValue](repeating: 0, count: 256)
+        var green = [CGGammaValue](repeating: 0, count: 256)
+        var blue = [CGGammaValue](repeating: 0, count: 256)
+        guard CGGetDisplayTransferByTable(id, 256, &red, &green, &blue, &count) == .success, count > 0 else { return }
+        // 首次使用时以当前 gamma 表为基准，避免重复叠加
+        if shared.gammaOriginals[id] == nil {
+            shared.gammaOriginals[id] = (red, green, blue, count)
+        }
+        guard let base = shared.gammaOriginals[id] else { return }
+        let factor = Float(0.15 + 0.85 * min(max(value, 0), 1))
+        let applyRed = base.red.map { $0 * factor }
+        let applyGreen = base.green.map { $0 * factor }
+        let applyBlue = base.blue.map { $0 * factor }
+        _ = CGSetDisplayTransferByTable(id, base.count, applyRed, applyGreen, applyBlue)
+    }
+
+    // MARK: - 系统输出音量（CoreAudio）
+
+    private static func defaultOutputDevice() -> AudioObjectID {
+        var device = AudioObjectID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device) == noErr else {
+            return AudioObjectID(kAudioObjectUnknown)
+        }
+        return device
+    }
+
+    private static func volumeAddress(element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyVolumeScalar,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: element
+        )
+    }
+
+    private static func systemOutputVolume() -> Double {
+        let device = defaultOutputDevice()
+        guard device != kAudioObjectUnknown else { return 0 }
+        for element in [kAudioObjectPropertyElementMain, 1] {
+            var address = volumeAddress(element: element)
+            var value: Float32 = 0
+            var size = UInt32(MemoryLayout<Float32>.size)
+            if AudioObjectGetPropertyData(device, &address, 0, nil, &size, &value) == noErr {
+                return Double(value)
+            }
+        }
+        return 0
+    }
+
+    private static func setSystemOutputVolume(_ value: Float) {
+        let device = defaultOutputDevice()
+        guard device != kAudioObjectUnknown else { return }
+        let clamped = min(max(value, 0), 1)
+        for element in [kAudioObjectPropertyElementMain, 1] {
+            var address = volumeAddress(element: element)
+            var writable: DarwinBoolean = false
+            guard AudioObjectIsPropertySettable(device, &address, &writable) == noErr, writable.boolValue else { continue }
+            var newValue = clamped
+            if AudioObjectSetPropertyData(device, &address, 0, nil, UInt32(MemoryLayout<Float32>.size), &newValue) == noErr { return }
+        }
+    }
+
+    private static func systemOutputMuted() -> Bool {
+        let device = defaultOutputDevice()
+        guard device != kAudioObjectUnknown else { return false }
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var value: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &value) == noErr else { return false }
+        return value != 0
+    }
+
+    private static func setSystemOutputMuted(_ muted: Bool) {
+        let device = defaultOutputDevice()
+        guard device != kAudioObjectUnknown else { return }
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var value: UInt32 = muted ? 1 : 0
+        _ = AudioObjectSetPropertyData(device, &address, 0, nil, UInt32(MemoryLayout<UInt32>.size), &value)
+    }
+
+    // MARK: - 持久化
+
+    private enum ValueKey: String {
+        case brightness = "DisplayControl.Brightness."
+        case volume = "DisplayControl.Volume."
+        case mute = "DisplayControl.Mute."
+    }
+
+    private static func key(_ kind: ValueKey, for stableID: String) -> String { kind.rawValue + stableID }
+
+    private static func savedValue(_ kind: ValueKey, for stableID: String) -> Double? {
+        let value = UserDefaults.standard.double(forKey: key(kind, for: stableID))
+        return UserDefaults.standard.object(forKey: key(kind, for: stableID)) == nil ? nil : value
+    }
+
+    private static func saveValue(_ value: Double, _ kind: ValueKey, for stableID: String) {
+        UserDefaults.standard.set(value, forKey: key(kind, for: stableID))
+    }
+}

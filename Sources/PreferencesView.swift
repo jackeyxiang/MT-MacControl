@@ -127,6 +127,8 @@ struct PreferencesView: View {
     @AppStorage("KeepRunningOnLidClose") private var keepRunningOnLidClose = false
     @AppStorage("AutoExitHeadlessOnDisconnect") private var autoExitOnDisconnect = true
     @AppStorage("AutoRestoreHeadlessOnConnect") private var autoRestoreOnConnect = true
+    @AppStorage("DisplayControlEnabled") private var displayControlEnabled = true
+    @AppStorage("DisplayControlRestoreOnLaunch") private var displayControlRestoreOnLaunch = true
     @State private var launchAtLogin = LaunchAtLoginHelper.shared.isEnabled
     @AppStorage(CLIToolInstaller.defaultsKey) private var cliToolEnabled = false
     @AppStorage("telemetryEnabled") private var telemetryEnabled = true
@@ -1601,6 +1603,33 @@ struct PreferencesView: View {
                                         }
                                     }
                                 }
+                            }
+
+                            SettingsCard(title: L("显示器亮度与音量控制", "Display Brightness & Volume Control")) {
+                                SettingsRow(L("启用显示器控制", "Enable Display Control"), subtitle: L("外接屏使用 DDC/CI 硬件调节，内屏使用原生亮度接口", "External displays use DDC/CI; built-in displays use native brightness")) {
+                                    Toggle("", isOn: $displayControlEnabled)
+                                        .toggleStyle(.switch)
+                                        .labelsHidden()
+                                        .onChange(of: displayControlEnabled) { newValue in
+                                            DisplayControlManager.shared.refresh()
+                                        }
+                                }
+
+                                Divider().padding(.horizontal, 16)
+
+                                SettingsRow(L("启动时恢复上次设置", "Restore Last Settings on Launch")) {
+                                    Toggle("", isOn: $displayControlRestoreOnLaunch)
+                                        .toggleStyle(.switch)
+                                        .labelsHidden()
+                                }
+
+                                Divider().padding(.horizontal, 16)
+
+                                VStack(alignment: .leading, spacing: 8) {
+                                    DisplayControlPanel()
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 12)
                             }
                         }
                     }
