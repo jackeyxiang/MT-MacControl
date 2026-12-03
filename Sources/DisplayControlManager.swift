@@ -93,6 +93,15 @@ final class DisplayControlManager: ObservableObject {
     @Published private(set) var isRefreshing = false
 
     private let workQueue = DispatchQueue(label: "com.waffle.MacHead.displayControl", qos: .userInitiated)
+    // 写入合并（对齐 MonitorControl 的 writeDDCNextValue / asyncPerformWriteDDCValues）：
+    // 滑块拖动每帧都会调用 setBrightness/setVolume，若每次都往 workQueue 塞一个完整
+    // 写入任务，DDC 的 I2C 延时会让队列堆积 → 亮度延迟、音量排在后面迟迟不执行。
+    // 改为只更新"最新值槽位"，写入任务执行时读取槽位最新值，且与上次写入值相同则跳过。
+    private let pendingQueue = DispatchQueue(label: "com.waffle.MacHead.displayControl.pending")
+    private var pendingBrightness: [CGDirectDisplayID: Double] = [:]
+    private var pendingVolume: [CGDirectDisplayID: Double] = [:]
+    private var lastAppliedBrightness: [CGDirectDisplayID: Double] = [:]
+    private var lastAppliedVolume: [CGDirectDisplayID: Double] = [:]
     private var gammaOriginals: [CGDirectDisplayID: (red: [CGGammaValue], green: [CGGammaValue], blue: [CGGammaValue], count: UInt32)] = [:]
     private var callbackRegistered = false
     private var started = false
@@ -201,6 +210,15 @@ final class DisplayControlManager: ObservableObject {
                 }
             }
 
+            // 回读后同步"上次写入值"缓存：外部（显示器按键/其他软件）改动亮度后，
+            // 用户再拖回该值时应能正常写入，不被去重缓存误判为重复。
+            self.pendingQueue.sync {
+                for display in updated {
+                    self.lastAppliedBrightness[display.id] = display.brightness
+                    self.lastAppliedVolume[display.id] = display.volume
+                }
+            }
+
             DispatchQueue.main.async {
                 self.displays = updated
                 self.isRefreshing = false
@@ -222,9 +240,14 @@ final class DisplayControlManager: ObservableObject {
                 self.displays[current].brightness = normalized
             }
         }
+        // 合并写入：槽位只保留最新值；队列任务执行时取槽位值，且与上次写入相同则跳过
+        pendingQueue.sync { self.pendingBrightness[targetID] = normalized }
         workQueue.async {
-            Self.applyBrightnessLocked(normalized, to: state)
-            Self.saveValue(normalized, .brightness, for: state.stableID)
+            guard let latest = self.pendingQueue.sync(execute: { self.pendingBrightness[targetID] }) else { return }
+            guard self.lastAppliedBrightness[targetID] != latest else { return }
+            Self.applyBrightnessLocked(latest, to: state)
+            Self.saveValue(latest, .brightness, for: state.stableID)
+            self.pendingQueue.sync { self.lastAppliedBrightness[targetID] = latest }
             self.publishChange()
         }
     }
@@ -240,13 +263,30 @@ final class DisplayControlManager: ObservableObject {
                 if normalized > 0 { self.displays[current].isMuted = false }
             }
         }
+        pendingQueue.sync { self.pendingVolume[targetID] = normalized }
         workQueue.async {
-            Self.applyVolumeLocked(normalized, to: state)
-            if normalized > 0 && state.isMuted {
+            guard let latest = self.pendingQueue.sync(execute: { self.pendingVolume[targetID] }) else { return }
+            guard self.lastAppliedVolume[targetID] != latest else { return }
+            Self.applyVolumeLocked(latest, to: state)
+            if latest > 0 && state.isMuted {
                 Self.applyMuteLocked(false, to: state)
                 UserDefaults.standard.set(false, forKey: Self.key(.mute, for: state.stableID))
             }
-            Self.saveValue(normalized, .volume, for: state.stableID)
+            Self.saveValue(latest, .volume, for: state.stableID)
+            self.pendingQueue.sync { self.lastAppliedVolume[targetID] = latest }
+
+            // 写入后回读校正：系统输出音量可能被其他软件（eqMac/系统声音）即时改写，
+            // 或写入未落到目标设备。回读真实值，偏差明显时同步回 UI，避免滑块卡在假值。
+            if state.volumeViaSystem || state.kind != .ddc {
+                let actual = Self.systemOutputVolume()
+                let deviceID = state.id
+                DispatchQueue.main.async {
+                    if let index = self.displays.firstIndex(where: { $0.id == deviceID }),
+                       abs(actual - self.displays[index].volume) > 0.02 {
+                        self.displays[index].volume = actual
+                    }
+                }
+            }
             self.publishChange()
         }
     }
