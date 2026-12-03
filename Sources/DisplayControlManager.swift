@@ -171,24 +171,14 @@ final class DisplayControlManager: ObservableObject {
                         // 拖动仍会真实写入显示器（很多显示器只写不读）。
                         updated[index].detail = "DDC 亮度不可读，可尝试直接写入"
                     }
-                    // 只有当默认音频输出设备本身带音量属性时，DDC 音量才对应用户听到的声音；
-                    // DP/HDMI 显示器没有音量属性时，即使 DDC 回包合法也应切系统输出。
-                    if Self.hasVolumeScalar(Self.defaultOutputDevice()),
-                       let values = DDCControl.shared.read(command: .volume, displayID: display.id), values.max > 0 {
-                        updated[index].volumeMax = values.max
-                        updated[index].volume = Double(values.current) / Double(values.max)
-                        if let mute = DDCControl.shared.read(command: .mute, displayID: display.id) {
-                            updated[index].isMuted = mute.current == 1
-                        }
-                    } else {
-                        // 显示器无扬声器 / 不支持 DDC 音量：滑块改为控制 Mac 系统输出，
-                        // 覆盖「音箱接在显示器 USB Hub 或 Mac 上」的常见场景。
-                        updated[index].volumeViaSystem = true
-                        updated[index].volume = Self.systemOutputVolume()
-                        updated[index].volumeMax = 100
-                        updated[index].isMuted = Self.systemOutputMuted()
-                        updated[index].detail = "DDC 音量不可读，已切换为系统输出"
-                    }
+                    // 音量一律走 CoreAudio 系统输出：声音实际输出到哪台设备，就控制哪台设备。
+                    // eqMac 虚拟设备 / USB 声卡 / 内置扬声器都暴露 VolumeScalar，写它即可生效；
+                    // DDC VCP 0x62 只控制显示器自带喇叭，且大量显示器假回读，
+                    // 与用户实际听到的声音无关 —— 不能再走 DDC（eqMac 场景因此完全失效）。
+                    updated[index].volumeViaSystem = true
+                    updated[index].volume = Self.systemOutputVolume()
+                    updated[index].volumeMax = 100
+                    updated[index].isMuted = Self.systemOutputMuted()
                 case .software:
                     updated[index].brightness = savedBrightness ?? 1
                     updated[index].brightnessMax = 100
@@ -366,19 +356,11 @@ final class DisplayControlManager: ObservableObject {
                     let fallback = Self.savedValue(.brightness, for: display.stableID)
                     states[index].brightness = Self.joinBrightness(ddc: ddcNormalized, fallback: fallback)
                 }
-                if Self.hasVolumeScalar(Self.defaultOutputDevice()),
-                   let values = DDCControl.shared.read(command: .volume, displayID: display.id), values.max > 0 {
-                    states[index].volumeMax = values.max
-                    states[index].volume = Double(values.current) / Double(values.max)
-                    if let mute = DDCControl.shared.read(command: .mute, displayID: display.id) {
-                        states[index].isMuted = mute.current == 1
-                    }
-                } else {
-                    states[index].volumeViaSystem = true
-                    states[index].volume = Self.systemOutputVolume()
-                    states[index].volumeMax = 100
-                    states[index].isMuted = Self.systemOutputMuted()
-                }
+                // 同 refresh：音量一律走 CoreAudio 系统输出，不走 DDC VCP 0x62
+                states[index].volumeViaSystem = true
+                states[index].volume = Self.systemOutputVolume()
+                states[index].volumeMax = 100
+                states[index].isMuted = Self.systemOutputMuted()
             case .software:
                 states[index].brightness = Self.savedValue(.brightness, for: display.stableID) ?? 1
                 states[index].volume = Self.systemOutputVolume()
@@ -441,9 +423,14 @@ final class DisplayControlManager: ObservableObject {
 
     /// DDC 回读归一化值 → 滑块归一化值（低段 DDC 恒为 0，用持久化值反推）
     private static func joinBrightness(ddc: Double, fallback: Double?) -> Double {
+        // Gamma 低段（滑块 < 0.5）：DDC 恒写 0，但 Dell 等显示器会忽略 0 并把当前亮度
+        // 当满值回报，此时 DDC 回读完全不可信。必须无条件采用持久化滑块值，
+        // 否则刷新会把滑块跳回 100%（用户报告"刷新回最大值但亮度没变"）。
+        if let saved = fallback, saved < brightnessSwitchPoint {
+            return min(max(saved, 0), 1)
+        }
+        // 硬件段：DDC 回读归一化值反推滑块值
         if ddc > 0.001 { return brightnessSwitchPoint + min(max(ddc, 0), 1) * (1 - brightnessSwitchPoint) }
-        // DDC 为 0：处于 Gamma 低段（含 0.5 临界点，此时 DDC 恰为 0 而 Gamma=1）。
-        // Gamma 值无法从硬件回读，持久化滑块值是唯一来源，直接采用。
         return min(max(fallback ?? 0, 0), 1)
     }
 

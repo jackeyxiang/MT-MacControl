@@ -72,6 +72,8 @@ CLI 直接访问 DDC/CI，不要求 MacHead 主程序正在运行。
   - `DisplayServices` 是私有框架且部分系统无独立 dylib，使用 `dlopen` + `dlsym` 动态获取原生亮度函数，避免强链接。
   - **混合亮度调光（对齐 MonitorControl combined brightness）**：滑块 0–50% 走 Gamma 软件调光（连续、可到全黑），50–100% 才走 DDC 硬件背光。DDC 回读归一化值经 `joinBrightness()` 反推为滑块值，低段 DDC 恒为 0 时用持久化值还原；DDC 最大值限幅 100（`DDC_MAX_DETECT_LIMIT`），Gamma 系数直接取归一化值（去掉 0.15 下限），因此滑块 0% 能真正全黑、低亮区线性灵敏。纯 DDC 硬件背光有物理下限（多数屏最低仍 15–30%），这是原先"拖到底也不黑、低段不灵敏"的根因。
   - **写入合并（对齐 MonitorControl `writeDDCNextValue` / `asyncPerformWriteDDCValues`）**：滑块拖动每帧调用 setBrightness/setVolume，若每次都往串行队列塞完整写入任务，DDC 的 I2C 延时会堆积 → 亮度延迟、音量排在后面"没反应"。改为只更新"最新值槽位"，写入任务执行时取槽位最新值，与上次写入值相同则跳过；refresh 回读后同步缓存避免误判。音量写入后回读真实设备音量校正 UI，避免滑块卡在乐观假值。
+  - **Gamma 低段回读修正**：滑块 <50% 时 DDC 恒写 0，但部分显示器（如 Dell P2415Q）会忽略 0 并把当前亮度当满值回报，`joinBrightness()` 若用该回读会把 UI 跳回 100%。修正为低段无条件采用持久化滑块值，只有 DDC 硬件段才用回读反推 —— 解决"刷新一下滑块跳到最大、实际亮度没变"。
+  - **音量统一走 CoreAudio 默认输出**：彻底移除 DDC 音量（`0x62`）读写。声音实际输出到哪台设备（eqMac 虚拟设备 / USB 声卡 / 内置扬声器）就控制哪台设备的 `VolumeScalar`；旧逻辑在默认设备**有** VolumeScalar 时反而走 DDC 写显示器，导致 eqMac 接管输出时音量完全无效。UI 提示会显示当前实际控制的设备名。
 - `Sources/DisplayControlView.swift`、`WebServer.swift`、`Dashboard.html`、`main.swift`
   - 分别为菜单栏 / 偏好设置 UI、HTTP API、Web 控制台、CLI 提供入口。
 
@@ -128,6 +130,7 @@ swift -e 'import CoreAudio; var a=AudioObjectPropertyAddress(mSelector:kAudioDev
 - 音量代理验证（同日 20:55）：默认输出 PHL 272P7V（transport=dprt）无 VolumeScalar；`volume all 73` 后内置扬声器音量从 0.311 → 0.73，`displays` 回读 73%，一致；测试后恢复 31%。此验证覆盖 eqMac 同类场景。
 - 混合调光验证（同日 21:10）：PHL 272P7V 滑块写入 0/25/50/75/100%，DDC 原始 current 依次为 0/0/0/50/100（max=100），符合 0–50% Gamma、50–100% DDC 的两段映射；`displays` 回读与写入值逐档一致（0/25/50/75/100%），闭环正确。新增 `machead ddc` 诊断命令可用。
 - 写入合并 + 音量回读校正验证（同日 21:20）：音量 `volume all 55` 后 CoreAudio 真实设备 scalar=0.55（写入落到目标设备）；亮度 0/30/50/80/100% 逐档回读一致；测试后恢复 42%/31%。用户现象"亮度延迟、音量没反应（Dell 36% vs 内置屏 45%）"根因为写入任务堆积 + UI 乐观值未回读校正，已修复。
+- 低段回读 + 音量通道修正验证（同日 21:45）：亮度写入 0/15/30/49/50/75/100% 后跨进程刷新回读逐档一致，Gamma 低段不再跳 100%；音量 `volume all 47` 后 CoreAudio 回退设备 scalar=0.47。用户装 eqMac 后其音量旋钮生效，但 MacHead 无效 —— 根因为 eqMac 虚拟设备有 VolumeScalar，旧逻辑却判定走 DDC；改为一律走 CoreAudio 默认输出后，UI 提示显示的实际控制设备即为 eqMac 虚拟设备。测试后恢复 42%/31%。
 
 ## 7. 版权与致谢
 
