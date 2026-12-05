@@ -15,6 +15,7 @@
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int gFailures = 0;
@@ -64,6 +65,12 @@ int main(int argc, char** argv)
     Check(direct->QueryInterface != NULL, "直接按 vtable 使用：QueryInterface 有效");
     Check(viaCom->QueryInterface == direct->QueryInterface,
           "按 COM 约定解一次引用：落到同一张 vtable");
+
+    // 隔离：Initialize 会建/清共享内存环与 IO 诊断文件。若用生产路径，
+    // 本探针会把正在跑的 coreaudiod 驱动实例的环清零（writeFrame→0、sessionId 变），
+    // 转发器因此判定"驱动重启"退出重连 —— 表现为构建后音频瞬断 + 延迟相位重建。
+    // 探针只验 bundle 结构，不需要真环，隔离到临时文件即可。
+    setenv("MACHEAD_SHM_PATH", "/tmp/mh-bundleprobe-ring.bin", 1);
 
     printf("=== 4. Initialize / 设备发布 ===\n");
     AudioServerPlugInHostRef host = NULL;   // 无宿主也能完成初始化（本驱动不依赖 host 服务）

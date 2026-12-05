@@ -215,7 +215,10 @@ static UInt32  gOutputChunkFrames = kOutputChunkFrames;
 static void ShmWriteLocked(const Float32* buf, UInt32 frames)
 {
     if (gShm == NULL || frames == 0) return;
-    mh_write(gShm, buf, frames);
+    const uint32_t written = mh_write(gShm, buf, frames);
+    // 环满 → mh_write 整批丢弃新数据。这会让听感"卡一下"，必须能在诊断里看到。
+    if (written < frames && gIODiag != NULL)
+        __atomic_add_fetch(&gIODiag->ringOverrun, (uint64_t)(frames - written), __ATOMIC_RELAXED);
     gShm->writer.lastWriteHostTime = mach_absolute_time();
     gShm->writer.ioCallbackCount++;      // 一次有效写出（聚合后不再等于 IO 周期数）
     gMixWriteCount++;
@@ -227,11 +230,19 @@ static void MixFlushLocked(void)
     if (gMixFrames == 0) return;
 
     const UInt32 total = gMixFrames * kNumChannels;
+    UInt32 clipped = 0;
     for (UInt32 i = 0; i < total; i++)
     {
         Float32 v = gMixBuf[i];
-        if (v > 1.0f)       { gMixBuf[i] = 1.0f;  __atomic_add_fetch(&gMixClipped, 1, __ATOMIC_RELAXED); }
-        else if (v < -1.0f) { gMixBuf[i] = -1.0f; __atomic_add_fetch(&gMixClipped, 1, __ATOMIC_RELAXED); }
+        if (v > 1.0f)       { gMixBuf[i] = 1.0f;  clipped++; }
+        else if (v < -1.0f) { gMixBuf[i] = -1.0f; clipped++; }
+    }
+    // 硬限幅是谐波失真（听感=毛刺/破音）。这里按"每次 flush 一次原子加"聚合，
+    // 不逐样本原子操作；同时写进 IO 诊断文件，让"是否还在削波"可被外部量化。
+    if (clipped != 0)
+    {
+        __atomic_add_fetch(&gMixClipped, clipped, __ATOMIC_RELAXED);
+        if (gIODiag != NULL) __atomic_add_fetch(&gIODiag->clipSamples, clipped, __ATOMIC_RELAXED);
     }
 
     // 追加到输出缓冲；攒满一块再写环（见 kOutputChunkFrames 的说明）
@@ -401,7 +412,7 @@ static void IODiagAttach(void)
     if (p == MAP_FAILED) return;
     gIODiag = (MacHeadIODiag*)p;
     __atomic_store_n(&gIODiag->magic, kMacHeadIODiagMagic, __ATOMIC_RELAXED);
-    __atomic_store_n(&gIODiag->version, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gIODiag->version, kMacHeadIODiagVersion, __ATOMIC_RELAXED);
 }
 
 static void ShmAttach(void)
@@ -679,6 +690,11 @@ static OSStatus Driver_Initialize(AudioServerPlugInDriverRef inDriver, AudioServ
     // P1：把共享内存环建起来。失败不影响设备发布（P0 功能仍然可用），
     // 只是 IO 回调写不出去，日志里会有 SHM open/mmap failed 可查。
     ShmAttach();
+
+    // 环刚建好时 writer 被 memset 过：必须立刻把当前音量镜像过去，
+    // 否则诊断读到的 vol 是"上一个会话的遗留值"（实测见过 0.120/-18dB，
+    // 与设备属性 1.000 不一致，排查时极易误判成音量被压）。
+    ShmPublishVolume();
 
     // 诊断：独立文件记录 HAL 实际调用的 IO 操作序列（ WriteMix 未调用问题定位）
     IODiagAttach();
@@ -1875,6 +1891,7 @@ static OSStatus Driver_DoIOOperation(AudioServerPlugInDriverRef inDriver,
         if (frames > kMaxIOMixFrames)
         {
             __atomic_add_fetch(&gMixContended, 1, __ATOMIC_RELAXED);
+            if (gIODiag != NULL) __atomic_add_fetch(&gIODiag->contendedCycles, 1, __ATOMIC_RELAXED);
             frames = kMaxIOMixFrames;
         }
         if (gShm != NULL && frames > gShm->writer.maxIOBufferFrames)
@@ -1886,6 +1903,7 @@ static OSStatus Driver_DoIOOperation(AudioServerPlugInDriverRef inDriver,
         if (pthread_mutex_trylock(&gMixLock) != 0)
         {
             __atomic_add_fetch(&gMixContended, 1, __ATOMIC_RELAXED);
+            if (gIODiag != NULL) __atomic_add_fetch(&gIODiag->contendedCycles, 1, __ATOMIC_RELAXED);
             return noErr;
         }
 

@@ -118,6 +118,10 @@ clang -o "$ROOT/build/pid-cpu"  "$ROOT/driver/pid-cpu.c"  -Wall -Wextra -O2
 clang -o "$ROOT/build/proc-cpu" "$ROOT/driver/proc-cpu.c" -Wall -Wextra -O2
 clang -o "$ROOT/build/sys-cpu"  "$ROOT/driver/sys-cpu.c"  -Wall -Wextra -O2
 
+echo "--- 构建 IO 诊断读取工具 build/iodiag-read ---"
+# 一条命令输出：HAL 十种 IO 操作计数 + 失真三计数（clip / contend / overrun）+ 环水位。
+clang -o "$ROOT/build/iodiag-read" "$ROOT/driver/iodiag-read.c" -Wall -Wextra -O2
+
 echo "--- 构建并运行冒烟测试 build/driver-smoke ---"
 # 不需要 sudo：在本进程里 dlopen，按宿主调用顺序走一遍 vtable
 # -Wno-nonnull：Initialize/CreateDevice 故意传 NULL（模拟没有 host 的极简场景）

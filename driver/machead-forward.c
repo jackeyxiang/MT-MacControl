@@ -198,12 +198,15 @@ static volatile uint64_t gSkipped    = 0;  // 为压延迟而丢弃的帧
 static volatile uint64_t gTrimEvents = 0;  // 治理触发次数
 static volatile uint64_t gTrimAvail  = 0;  // 最近一次触发时的积压
 static volatile uint64_t gExtraBufs  = 0;  // 出现 >1 个 buffer 的回调次数（格式协商异常）
+static volatile uint64_t gConvergeSkipped = 0;  // 启动相位收敛一次性丢弃的帧
 
 // 1 = 正在预热（只补静音、不消费），直到环里攒够 MH_PRIME_FRAMES
 static volatile uint32_t gPriming = 1;
 // 环空开始的时刻（秒）。用来区分「偶发一瞬间取空」和「真的断流」：
 // 前者只补一次静音，后者才值得退回预热。
 static double gStarveSince = 0;
+// 1 = 本会话已完成一次启动相位收敛（只在第一个有数据的回调上做，reset 在 SeekToLive）
+static volatile uint32_t gConvergeDone = 0;
 
 // 积压超过高水位就跳到低水位。
 //
@@ -218,6 +221,18 @@ static double gStarveSince = 0;
 // 两端同频但相位独立的两个环（写端 48000/s、读端按设备时钟取），相位一旦错开
 // 读端就会周期性拿不到货；垫一段缓冲让抖动被吸收。这就是音频引擎都要预充缓冲的原因。
 #define MH_PRIME_FRAMES   4096u  // 4096/48000 ≈ 85ms
+
+// 启动相位收敛（P0-1）
+//
+// 现象：稳态 lag 恒为 10752 帧 = 224ms（2026-12-05 实测），看视频时声音比画面晚 0.2 秒。
+// 成因：`SeekToLive` 对齐到"当前写位置"之后，到 AudioUnit 真正开始拉数据这段
+//       （驱动装 AU、协商格式、启动 IO，实测约 200ms）里，驱动已经写进去一大截。
+//       之后两端速率完全相同（都是 48000/s），谁也不会追谁 —— 这份领先量就永久固化。
+// 对策：本会话第一次在有数据的回调上，把积压一次性削到目标水位（= 预热目标 85ms）。
+//       只削一次（gConvergeDone），稳态下是零成本分支；200ms 的延迟降到 85ms。
+//       削完用 2.7ms 淡入接上，避免硬跳变成"咔"一声。
+#define MH_LATENCY_TARGET_FRAMES  ((uint64_t)MH_PRIME_FRAMES)
+#define MH_LATENCY_DEADBAND       1024u  // 目标水位 + 一个缓冲窗口内算"已就位"，不折腾
 
 // 欠载时不能把信号硬切成 0：每 4ms 一次的「有信号→静音→有信号」跳变就是一串爆音
 // （用户描述的「炸裂」「发抖」很大一部分来自这里）。用 2.7ms 短斜坡淡出/淡入，
@@ -299,6 +314,23 @@ static OSStatus RenderProc(void* inRefCon,
 
         if (!gPriming)
         {
+            // 启动相位收敛：只在"本会话还没收敛过"时动手，且只削一次。
+            if (!gConvergeDone)
+            {
+                const uint64_t a2 = mh_available(shm);
+                if (a2 > MH_LATENCY_TARGET_FRAMES + MH_LATENCY_DEADBAND)
+                {
+                    const uint64_t excess = a2 - MH_LATENCY_TARGET_FRAMES;
+                    gConvergeSkipped += mh_skip(shm, excess);
+                    gFadeInLeft = MH_FADE_FRAMES;   // 削掉一段后短淡入，避免硬跳变
+                    gConvergeDone = 1;
+                }
+                else if (a2 >= MH_LATENCY_TARGET_FRAMES)
+                {
+                    gConvergeDone = 1;              // 已在目标水位，无需干预
+                }
+            }
+
             // 驱动侧已乘过音量，这里原样搬 —— 不要再乘一次
             got = mh_read(shm, out, inNumberFrames);
         }
@@ -419,6 +451,8 @@ static void SeekToLive(MacHeadSharedMemory* shm)
     __atomic_store_n(&shm->reader.readFrame,
                      __atomic_load_n(&shm->writer.writeFrame, __ATOMIC_ACQUIRE),
                      __ATOMIC_RELEASE);
+    // 新会话 = 新的相位关系：允许再收敛一次
+    gConvergeDone = 0;
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -619,6 +653,7 @@ int main(int argc, char** argv)
     double lastPrint = t0;
     uint64_t lastPulled = 0;
     uint64_t lastTrim = 0;
+    uint64_t lastConverge = 0;
     int lastExtra = 0;
 
     while (!gStop && (seconds <= 0 || (NowSeconds() - t0) < seconds))
@@ -662,6 +697,15 @@ int main(int argc, char** argv)
                    (unsigned)((uint64_t)kMacHeadRingFrames * MH_TRIM_LOW_PCT * 1000u
                               / 100u / rate));
         }
+        if (gConvergeSkipped != lastConverge)
+        {
+            lastConverge = gConvergeSkipped;
+            printf("[latency] 启动相位收敛：丢弃 %llu 帧(%.0f ms)，延迟锁在 ~%llu 帧(%.0f ms)\n",
+                   (unsigned long long)gConvergeSkipped,
+                   (double)gConvergeSkipped * 1000.0 / (double)rate,
+                   (unsigned long long)MH_LATENCY_TARGET_FRAMES,
+                   (double)MH_LATENCY_TARGET_FRAMES * 1000.0 / (double)rate);
+        }
         if (gExtraBufs > 0 && lastExtra == 0)
         {
             lastExtra = 1;
@@ -693,10 +737,14 @@ int main(int argc, char** argv)
                (unsigned long long)gSkipped,
                (double)gSkipped * 1000.0 / (double)rate,
                (unsigned long long)gTrimEvents);
+        printf("启动收敛   : %llu 帧（%.1f ms，一次性；0 表示启动就没有多余相位）\n",
+               (unsigned long long)gConvergeSkipped,
+               (double)gConvergeSkipped * 1000.0 / (double)rate);
         printf("音频峰值   : %.4f（驱动已乘过设备音量，故不必等于音源幅度）\n", gPeak);
-        printf("SUMMARY pulled=%llu under=%llu calls=%llu peak=%.4f skip=%llu\n",
+        printf("SUMMARY pulled=%llu under=%llu calls=%llu peak=%.4f skip=%llu converge=%llu\n",
                (unsigned long long)gPulled, (unsigned long long)gSilence,
-               (unsigned long long)gCalls, gPeak, (unsigned long long)gSkipped);
+               (unsigned long long)gCalls, gPeak, (unsigned long long)gSkipped,
+               (unsigned long long)gConvergeSkipped);
 
         if (gCalls == 0)
         {

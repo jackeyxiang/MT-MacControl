@@ -71,7 +71,7 @@ typedef struct
     volatile uint32_t volumeBits;        // 当前音量的 Float32 位模式
     volatile uint32_t muted;             // 0/1
     volatile uint32_t emptyCallbacks;    // 回调了但 buffer 为 NULL 的次数（诊断）
-    volatile uint32_t zeroPeriod;        // 当前零时间戳周期（帧，2 的幂，≤ 缓冲帧数）
+    volatile uint32_t zeroPeriod;        // 零时间戳周期（帧）：恒 48000，与 IO 缓冲解耦（SDK 只要求 ≥ 10923）
     volatile uint32_t lastIOBufferFrames;// 最近一次 HAL 报上来的 IO 缓冲帧数（诊断）
 } MacHeadShmWriter;             // 64 字节
 
