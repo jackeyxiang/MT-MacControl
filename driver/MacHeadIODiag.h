@@ -41,6 +41,24 @@
  *   volWriters.absorbedWrites：驱动对「值没变」的写入不再 ShmPublish + PropertiesChanged，
  *   只把这个计数 +1。它衡量的是「有多少次写入是 HAL/客户端的回声」——这个数越高，
  *   说明广播→回读→再写的回环越重，也正是滑块来回跳的放大器。
+ *
+ * v5 追加（2026-12-05，静音读值探针）：回答「静音时把 VolumeScalar 读成 0，会不会
+ *   被客户端读-改-写回 0，把真实音量一并烧掉」。
+ *   背景：macOS 原生设备静音时音量条保持原位（读的是保留值），而本驱动在静音时
+ *   VolumeScalar 返回 0、VolumeDecibels 却返回真实值 —— 两者不对称。若某个客户端
+ *   做「读标量 → 加/减一点 → 写回」，读到的 0 就会被写回，gState.volume 真的变成 0；
+ *   之后解除静音就是彻底无声，且用户只会觉得「声音丢了」。
+ *   P1-9 只观测不改行为，真机结论是「会」：5 次 0 值写入全部落在静音态（最近一次
+ *   pid=1299 ControlCenter.app），且自测里原样回写 0 让 Decibels 从 -6.02 掉到 -96.00。
+ *   P1-10 据此改语义：静音不再体现在标量值上，只由 Mute 属性表达（对齐原生设备）。
+ *   本结构保持不变，改用作文回归监控：改完后再涨就说明还有客户端拿旧 0 在写。
+ *
+ * 判读口径：
+ *   mutedScalarReads         静音态读标量的次数 —— 暴露面有多大
+ *   zeroWrites               任何 0 值音量写入（含用户真把滑块拖到底）—— 分母
+ *   zeroWritesWhileMuted     **危险信号**：静音下写 0，会把真实音量烧成 0
+ *   zeroWritesAfterMutedRead **因果关系**：读标量之后 1 秒内出现 0 值写入
+ * 改语义后前两个仍会涨（HAL 照样读、用户照样能拖到底），后两个应为 0。
  */
 #ifndef MACHEAD_IODIAG_H
 #define MACHEAD_IODIAG_H
@@ -49,7 +67,7 @@
 
 #define kMacHeadIODiagPath "/tmp/com.machead.iodiag"
 #define kMacHeadIODiagMagic 0x4D484944u  // 'MHID'
-#define kMacHeadIODiagVersion 4u
+#define kMacHeadIODiagVersion 5u
 
 // 音量写入者表（v4）。槽位按「可执行文件名哈希」聚合，同进程换 pid 仍归一。
 #define kVolWriterSlots 6
@@ -73,6 +91,28 @@ typedef struct {
     volatile uint32_t absorbedWrites;
     MacHeadVolWriter  slots[kVolWriterSlots];
 } MacHeadVolWriters;
+
+// 静音读值探针（v5）。全部只在属性线程写，读取器按偏移读，无锁。
+//
+// 判读口径（关键）：
+//   mutedScalarReads         —— 我们「对外发出 0」的次数。量的是暴露面。
+//   zeroWrites               —— 任何 0 值音量写入（含用户真把滑块拖到底）。是分母。
+//   zeroWritesWhileMuted     —— **危险信号**：在静音状态下写 0，会把真实音量烧成 0。
+//   zeroWritesAfterMutedRead —— **因果关系**：发出 0 之后 1 秒内出现 0 值写入。
+//                               静音下正常操作不可能产生这种时序，出现即是回写。
+// 前两个是背景，后两个才是判据。全为 0 → 理论风险未落地，保持现有语义。
+#define kMutedReadWindowNanos (1ull * 1000ull * 1000ull * 1000ull)
+
+typedef struct {
+    volatile uint64_t mutedScalarReads;          // 静音时 VolumeScalar/ScalarValue 返回 0 的读取次数
+    volatile uint64_t zeroWrites;                // 值 <= 1e-6 的音量写入次数（全集）
+    volatile uint64_t zeroWritesWhileMuted;      // 静音状态下写入 0 的生效次数（真·误写回）
+    volatile uint64_t zeroWritesAfterMutedRead;  // 发出 0 后 1s 内出现的 0 写入次数（疑似回写）
+    volatile uint64_t lastMutedReadHostTime;     // 最近一次静音读 0 的时刻（mach 绝对时基）
+    volatile uint64_t lastZeroWriteHostTime;     // 最近一次 0 值写入的时刻
+    volatile uint32_t lastZeroWritePid;          // 写 0 的进程
+    volatile uint32_t lastZeroWriteWasMuted;     // 写 0 发生时是否处于静音
+} MacHeadMuteProbe;
 
 // 10 种 IO 操作，索引即数组下标
 enum {
@@ -104,6 +144,7 @@ typedef struct {
     // v4 追加在 magic/version 之后：这样 v1~v3 的读取器按固定偏移读 magic/version
     // 仍然成立，旧工具遇到 v4 文件不会误判成「不是 MacHead 的诊断文件」。
     MacHeadVolWriters volWriters;        // v4
+    MacHeadMuteProbe  muteProbe;         // v5（sizeof 864 → 920）
 } MacHeadIODiag;
 
 // 把 HAL 的 four-char operationID 映射到数组下标；未知返回 kIODiag_Count

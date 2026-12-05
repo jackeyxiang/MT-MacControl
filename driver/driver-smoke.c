@@ -83,6 +83,26 @@ static Float32 RingSample(uint64_t endFrame, uint32_t backFrames, uint32_t chann
     return gRing->data[idx * gRing->header.channels + channel];
 }
 
+// 读诊断文件里的静音探针快照（v5）。
+// 为什么要在用例内部取差值而不是最后统一断言：探针的价值恰恰是"能不能抓到"，
+// 用「用例前 vs 用例后」的净增量才能证明不是别的东西凑出来的数。
+static void SmokeReadMuteProbe(MacHeadMuteProbe* out)
+{
+    memset((void*)out, 0, sizeof(*out));
+    char dpath[512];
+    snprintf(dpath, sizeof(dpath), "%s.iodiag", SmokeShmPath());
+    int fd = open(dpath, O_RDONLY);
+    if (fd < 0) return;
+    MacHeadIODiag* dg = (MacHeadIODiag*)mmap(NULL, sizeof(MacHeadIODiag),
+                                             PROT_READ, MAP_SHARED, fd, 0);
+    if (dg != MAP_FAILED)
+    {
+        memcpy((void*)out, (const void*)&dg->muteProbe, sizeof(*out));
+        munmap(dg, sizeof(MacHeadIODiag));
+    }
+    close(fd);
+}
+
 #define CHECK(cond, msg)                                    \
     do {                                                    \
         gChecks++;                                          \
@@ -679,6 +699,115 @@ int main(int argc, char** argv)
         CHECK(st == noErr, "重复写同值仍返回 noErr（幂等路径不报错）" );
     }
 
+    // === v5 静音读值探针 + P1-10 语义（静音不再读成 0）===
+    // 真机已证：静音读 0 会被客户端写回，把 volume 烧成 0。这里锁死新语义：
+    //   · 静音时标量读回保留音量（对齐原生设备，音量条保持原位）
+    //   · 静音时写同值 = 回声，既不吸收音量也不解除静音
+    //   · 静音时写不同值才是用户操作，解除静音
+    // 探针方面：证明「0 值写入」仍被抓得到（否则回归监控是瞎的）。
+    printf("  -- v5 静音读值/语义 --\n");
+    {
+        AudioObjectPropertyAddress muteAddr = { kAudioDevicePropertyMute,
+                                                kAudioObjectPropertyScopeOutput,
+                                                kAudioObjectPropertyElementMain };
+        // 显式指定地址，不依赖上一段留下的 mSelector
+        addr.mSelector = kAudioDevicePropertyVolumeScalar;
+        addr.mScope    = kAudioObjectPropertyScopeOutput;
+        addr.mElement  = kAudioObjectPropertyElementMain;
+
+        // 前置：写一个明确的非零值。它绝不能被算进 "0 值写入"。
+        Float32 keep = 0.5f;
+        CHECK(iface->SetPropertyData(driver, devID, getpid(), &addr, 0, NULL,
+                                     sizeof(keep), &keep) == noErr, "前置：写入音量 0.5");
+
+        MacHeadMuteProbe before;
+        SmokeReadMuteProbe(&before);
+
+        UInt32 on = 1;
+        CHECK(iface->SetPropertyData(driver, devID, getpid(), &muteAddr, 0, NULL,
+                                     sizeof(on), &on) == noErr, "静音成功");
+
+        // 关键断言 1：静音时标量读回保留值，不是 0
+        Float32 rb = -1.0f;
+        UInt32 sz = sizeof(rb);
+        CHECK(iface->GetPropertyData(driver, devID, getpid(), &addr, 0, NULL,
+                                     sizeof(rb), &sz, &rb) == noErr, "静音下读 VolumeScalar 成功");
+        CHECKF(rb > 0.4f,
+               "静音时标量读回保留音量 %.4f（不再是 0）—— 客户端无从把 0 写回",
+               (double)rb);
+
+        // 关键断言 2：dB 与标量必须一致（改动前这里会分叉成 0 / -6.02）
+        Float32 dbOn = -1.0f;
+        UInt32 dsz = sizeof(dbOn);
+        AudioObjectPropertyAddress dbAddr = { kAudioDevicePropertyVolumeDecibels,
+                                              kAudioObjectPropertyScopeOutput,
+                                              kAudioObjectPropertyElementMain };
+        if (iface->GetPropertyData(driver, devID, getpid(), &dbAddr, 0, NULL,
+                                   sizeof(dbOn), &dsz, &dbOn) == noErr)
+            CHECKF(dbOn > -12.0f, "静音时 Decibels 与标量一致（%.2f dB，不是 -96）", (double)dbOn);
+
+        // 关键断言 3：HAL 回声（同值写回）绝不能解除静音
+        st = iface->SetPropertyData(driver, devID, getpid(), &addr, 0, NULL,
+                                    sizeof(rb), &rb);
+        CHECK(st == noErr, "把读到的保留值原样写回（模拟 HAL Reconcile）");
+        UInt32 mutedAfter = 0;
+        UInt32 msz = sizeof(mutedAfter);
+        iface->GetPropertyData(driver, devID, getpid(), &muteAddr, 0, NULL,
+                               sizeof(mutedAfter), &msz, &mutedAfter);
+        CHECKF(mutedAfter == 1u, "同值写回没有解除静音（mute=%u）—— 否则等于换个方式翻车",
+               (unsigned)mutedAfter);
+
+        // 关键断言 4：真用户改值才解除静音
+        Float32 user = 0.31f;
+        iface->SetPropertyData(driver, devID, getpid(), &addr, 0, NULL, sizeof(user), &user);
+        msz = sizeof(mutedAfter);
+        iface->GetPropertyData(driver, devID, getpid(), &muteAddr, 0, NULL,
+                               sizeof(mutedAfter), &msz, &mutedAfter);
+        CHECKF(mutedAfter == 0u, "改成不同值后解除静音（mute=%u）—— 与系统行为一致",
+               (unsigned)mutedAfter);
+
+        // 探针：再静音并写一次 0 —— P1-11 起这次写入会被吸收（不改音量、不解除静音），
+        // 但必须仍然记账：回归监控要能看见「有人试图写 0」。
+        iface->SetPropertyData(driver, devID, getpid(), &muteAddr, 0, NULL, sizeof(on), &on);
+        Float32 zero = 0.0f;
+        iface->SetPropertyData(driver, devID, getpid(), &addr, 0, NULL, sizeof(zero), &zero);
+
+        Float32 stillThere = -1.0f;
+        sz = sizeof(stillThere);
+        iface->GetPropertyData(driver, devID, getpid(), &addr, 0, NULL,
+                               sizeof(stillThere), &sz, &stillThere);
+        CHECKF(stillThere > 0.2f,
+               "静音态写 0 被吸收，真实音量没被烧掉（仍为 %.4f）", (double)stillThere);
+
+        MacHeadMuteProbe after;
+        SmokeReadMuteProbe(&after);
+        CHECKF(after.zeroWrites == before.zeroWrites + 1,
+               "0 值写入恰好计一次、非零写入不计（%llu → %llu）",
+               (unsigned long long)before.zeroWrites, (unsigned long long)after.zeroWrites);
+        CHECKF(after.zeroWritesWhileMuted == before.zeroWritesWhileMuted + 1,
+               "静音态写 0 仍被标记为危险信号（%llu → %llu）",
+               (unsigned long long)before.zeroWritesWhileMuted,
+               (unsigned long long)after.zeroWritesWhileMuted);
+        CHECKF(after.zeroWritesAfterMutedRead == before.zeroWritesAfterMutedRead + 1,
+               "读标量后 1 秒内的 0 写入被归因为回写（%llu → %llu）",
+               (unsigned long long)before.zeroWritesAfterMutedRead,
+               (unsigned long long)after.zeroWritesAfterMutedRead);
+        CHECKF(after.mutedScalarReads > before.mutedScalarReads,
+               "静音态读标量被计数（%llu → %llu）",
+               (unsigned long long)before.mutedScalarReads,
+               (unsigned long long)after.mutedScalarReads);
+        CHECKF(after.lastZeroWritePid == (uint32_t)getpid(),
+               "最近一次 0 值写入的 pid 被记录（期望 %d，实测 %u）",
+               (int)getpid(), after.lastZeroWritePid);
+
+        // 收尾：解除静音并恢复音量，避免污染真机状态与后续断言
+        UInt32 off = 0;
+        iface->SetPropertyData(driver, devID, getpid(), &muteAddr, 0, NULL, sizeof(off), &off);
+        Float32 restore = 0.42f;
+        iface->SetPropertyData(driver, devID, getpid(), &addr, 0, NULL,
+                               sizeof(restore), &restore);
+    }
+
     // === v3 争用探针：方案 A 之后锁已无非实时持有者，overlapEvents 必须为 0 ===
     // 这一项同时验证两件事：StartIO/StopIO 在正常边界不会误报"撞上实时线程"，
     // 以及 WriteMix 确实在记持锁耗时（maxHoldTicks > 0 说明埋点接上了）。
@@ -743,6 +872,23 @@ int main(int argc, char** argv)
                        "并非所有写入都被吸收（生效=%llu）",
                        (unsigned long long)(dg->volWriters.totalWrites
                                             - dg->volWriters.absorbedWrites));
+
+                // v5：静音读值探针（P1-9）。上面已制造过一次「静音读 0 → 写回 0」，
+                // 这里断言计数器确实接上了；同时确认 0 值计数没有把正常写入算进来。
+                CHECKF(dg->version >= 5u, "诊断布局为 v5（实测 v%u）", dg->version);
+                CHECKF(dg->muteProbe.mutedScalarReads >= 1,
+                       "静音读标量计数已接上（%llu 次）",
+                       (unsigned long long)dg->muteProbe.mutedScalarReads);
+                CHECKF(dg->muteProbe.zeroWritesWhileMuted >= 1,
+                       "静音态写 0 已被捕获（%llu 次）",
+                       (unsigned long long)dg->muteProbe.zeroWritesWhileMuted);
+                CHECKF(dg->muteProbe.zeroWritesAfterMutedRead >= 1,
+                       "发出 0 后 1 秒内的 0 写入已被归因（%llu 次）",
+                       (unsigned long long)dg->muteProbe.zeroWritesAfterMutedRead);
+                CHECKF(dg->muteProbe.zeroWrites < dg->volWriters.totalWrites,
+                       "0 值写入只占写入总数的一部分（%llu / %llu）—— 非零写入未被误计",
+                       (unsigned long long)dg->muteProbe.zeroWrites,
+                       (unsigned long long)dg->volWriters.totalWrites);
                 munmap(dg, sizeof(MacHeadIODiag));
             }
             close(dfd);

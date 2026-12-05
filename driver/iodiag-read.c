@@ -40,7 +40,19 @@ static const char* kOpNames[] = {
 };
 
 // 各版本布局：字段偏移与总长度（顺序：base 数组 → v2 三计数 → v3 两计数 → magic/version）
-enum { kBaseEnd = 320, kV2End = 352, kV3End = 368, kV4End = 864 };
+enum { kBaseEnd = 320, kV2End = 352, kV3End = 368, kV4End = 864, kV5End = 920 };
+
+// v5 静音读值探针：紧接 volWriters 之后（864 起），全部 8 字节字段
+enum {
+    kMuteReadsOff      = 864,   // mutedScalarReads
+    kZeroWritesOff     = 872,   // zeroWrites
+    kZeroMutedOff      = 880,   // zeroWritesWhileMuted
+    kZeroAfterReadOff  = 888,   // zeroWritesAfterMutedRead
+    kLastMutedReadOff  = 896,   // lastMutedReadHostTime（纳秒）
+    kLastZeroWriteOff  = 904,   // lastZeroWriteHostTime（纳秒）
+    kLastZeroPidOff    = 912,   // lastZeroWritePid
+    kLastZeroMutedOff  = 916    // lastZeroWriteWasMuted
+};
 
 // v4 音量写入者表：紧接 magic/version 之后（368 起），槽位 80 字节
 enum {
@@ -96,7 +108,8 @@ int main(int argc, char** argv)
     const size_t mapSize = (size_t)st.st_size;
     size_t magicOff;
     unsigned layoutVer;
-    if (mapSize >= kV4End)      { layoutVer = 4; magicOff = 360; }
+    if (mapSize >= kV5End)      { layoutVer = 5; magicOff = 360; }
+    else if (mapSize >= kV4End) { layoutVer = 4; magicOff = 360; }
     else if (mapSize >= kV3End) { layoutVer = 3; magicOff = 360; }
     else if (mapSize >= kV2End) { layoutVer = 2; magicOff = 344; }
     else                        { layoutVer = 1; magicOff = 320; }
@@ -202,8 +215,26 @@ int main(int argc, char** argv)
             if (*c == '"' || *c == '\\') *c = '_';
     }
 
-    const uint64_t willAsked = Rd64(d, (size_t)kIODiag_WriteMix * 8);
-    const uint64_t willTrue  = Rd64(d, 80 + (size_t)kIODiag_WriteMix * 8);
+    // v5：静音读值探针（P1-9）。判据是「静音下写 0」与「发出 0 后 1 秒内写 0」，
+    // 而不是「写 0 的总数」——用户自己把滑块拖到底也会写 0，那是正常操作。
+    const int hasV5 = (layoutVer >= 5);
+    uint64_t muteReads = 0, zeroWrites = 0, zeroMuted = 0, zeroAfterRead = 0;
+    uint64_t lastMutedReadNs = 0, lastZeroWriteNs = 0;
+    uint32_t lastZeroPid = 0, lastZeroWasMuted = 0;
+    if (hasV5)
+    {
+        muteReads     = Rd64(d, kMuteReadsOff);
+        zeroWrites    = Rd64(d, kZeroWritesOff);
+        zeroMuted     = Rd64(d, kZeroMutedOff);
+        zeroAfterRead = Rd64(d, kZeroAfterReadOff);
+        lastMutedReadNs = Rd64(d, kLastMutedReadOff);
+        lastZeroWriteNs = Rd64(d, kLastZeroWriteOff);
+        lastZeroPid     = Rd32(d, kLastZeroPidOff);
+        lastZeroWasMuted = Rd32(d, kLastZeroMutedOff);
+        (void)lastZeroWasMuted;   // 字段保留给脚本消费；此处聚合展示用不到
+    }
+
+    const uint64_t willAsked = Rd64(d, (size_t)kIODiag_WriteMix * 8);    const uint64_t willTrue  = Rd64(d, 80 + (size_t)kIODiag_WriteMix * 8);
     const uint64_t doCalled  = Rd64(d, 160 + (size_t)kIODiag_WriteMix * 8);
     const uint64_t beginCal  = Rd64(d, 240 + (size_t)kIODiag_WriteMix * 8);
 
@@ -217,7 +248,9 @@ int main(int argc, char** argv)
                "\"startIO\":%u,\"stopIO\":%u,\"cb\":%llu,"
                "\"volWrites\":%llu,\"volAbsorbed\":%llu,\"volApplied\":%llu,"
                "\"volWriterPid\":%u,\"volWriterName\":\"%s\","
-               "\"volWriterValue\":%.4f,\"volWriterMute\":%u}\n",
+               "\"volWriterValue\":%.4f,\"volWriterMute\":%u,"
+               "\"mutedReads\":%llu,\"zeroWrites\":%llu,\"zeroWritesWhileMuted\":%llu,"
+               "\"zeroWritesAfterMutedRead\":%llu,\"lastZeroWritePid\":%u}\n",
                ver, layoutVer,
                (unsigned long long)willAsked, (unsigned long long)willTrue,
                (unsigned long long)beginCal, (unsigned long long)doCalled,
@@ -231,7 +264,10 @@ int main(int argc, char** argv)
                (unsigned long long)volTotal, (unsigned long long)volAbsorbed,
                (unsigned long long)(volTotal > volAbsorbed ? volTotal - volAbsorbed : 0),
                volTopPid, volTopName,
-               (double)volTopValue, volTopMute);
+               (double)volTopValue, volTopMute,
+               (unsigned long long)muteReads, (unsigned long long)zeroWrites,
+               (unsigned long long)zeroMuted, (unsigned long long)zeroAfterRead,
+               lastZeroPid);
         munmap(d, mapSize);
         return 0;
     }
@@ -340,6 +376,65 @@ int main(int argc, char** argv)
                 printf("            → 最近一次来自 host（pid=0）：HAL 在代客户端转发，"
                        "没透传 pid；此时只能知道是 coreaudiod 代写\n");
         }
+    }
+
+    if (hasV5)
+    {
+        printf("\n[静音读值探针] 静音态读标量 %llu 次；0 值写入 %llu 次"
+               "（其中静音态 %llu 次、读标量后 1 秒内 %llu 次）\n",
+               (unsigned long long)muteReads, (unsigned long long)zeroWrites,
+               (unsigned long long)zeroMuted, (unsigned long long)zeroAfterRead);
+        // v5 驱动已改语义（P1-10 静音不读 0、P1-11 静音态写 0 被吸收），所以这两个计数
+        // 现在是**回归监控**而不是故障指示灯：
+        //   zeroAfterRead 仍非 0 → 真有客户端在「读后写 0」，是硬故障
+        //   zeroMuted 非 0 但 zeroAfterRead 为 0 → 技术性归零（ControlCenter 拖滑块路过 0），
+        //                                          已被吸收，音量未受影响
+        if (zeroAfterRead != 0)
+        {
+            printf("           ⚠️ 仍有「读标量后 1 秒内写 0」（%llu 次，最近 pid=%u）：\n"
+                   "              这是真的读-改-写回环，不该再出现，请按 pid 追该客户端。\n",
+                   (unsigned long long)zeroAfterRead, lastZeroPid);
+        }
+        else if (zeroMuted != 0)
+        {
+            printf("           ℹ️ 静音态 0 值写入 %llu 次（最近 pid=%u），全部被吸收、音量未受影响。\n"
+                   "              典型来源：ControlCenter 拖滑块时先写 0 再写目标值（防爆音）。\n",
+                   (unsigned long long)zeroMuted, lastZeroPid);
+        }
+        else if (muteReads == 0)
+        {
+            printf("           → 还没有客户端在静音时读标量：样本不足，"
+                   "验证时请先静音再放音乐、拖滑块\n");
+        }
+        else
+        {
+            printf("           ✅ 健康：静音下被读 %llu 次，没有一次引发 0 值写入。\n"
+                   "              静音语义已对齐原生设备（读回保留音量，只有 Mute 表达静音）。\n",
+                   (unsigned long long)muteReads);
+            if (lastMutedReadNs != 0)
+            {
+                static mach_timebase_info_data_t tb4;
+                if (tb4.denom == 0) mach_timebase_info(&tb4);
+                const uint64_t nowNs = mach_absolute_time() / (tb4.denom ? tb4.denom : 1) * tb4.numer;
+                if (nowNs >= lastMutedReadNs)
+                    printf("              最近一次静音态读标量：%.1f 秒前\n",
+                           (double)(nowNs - lastMutedReadNs) / 1e9);
+            }
+        }
+        if (lastZeroWriteNs != 0)
+        {
+            static mach_timebase_info_data_t tb3;
+            if (tb3.denom == 0) mach_timebase_info(&tb3);
+            const uint64_t nowNs = mach_absolute_time() / (tb3.denom ? tb3.denom : 1) * tb3.numer;
+            const double ago = (nowNs >= lastZeroWriteNs)
+                             ? (double)(nowNs - lastZeroWriteNs) / 1e9 : 0.0;
+            printf("              最近一次 0 值写入：pid=%u  距今 %.1f 秒\n",
+                   lastZeroPid, ago);
+        }
+    }
+    else
+    {
+        printf("\n⚠️ 诊断文件是布局 v%u：没有静音读值探针（需 v5 驱动）\n", layoutVer);
     }
 
     if (layoutVer < 4)

@@ -675,6 +675,51 @@ static void CountAbsorbedWrite(void)
     __atomic_add_fetch(&gIODiag->volWriters.absorbedWrites, 1, __ATOMIC_RELAXED);
 }
 
+// === P1-9 / P1-10：静音读值探针 ===
+//
+// 要回答的问题：静音时 VolumeScalar 被读成 0，会不会被某个客户端「读-改-写」回 0，
+// 把真实音量一起烧掉（之后解除静音彻底无声）。
+//
+// P1-9 只装仪表、不动行为，真机结论是「会」：
+//   · 5 次 0 值写入全部落在静音态，最近一次 pid=1299（ControlCenter.app）；
+//   · 自测里「读到 0 再原样写回」直接把 Decibels 从 -6.02 打到 -96.00 ——
+//     gState.volume 真的被烧成 0，伤害机制得到验证。
+// P1-10 据此改语义：静音不再体现在标量值上，只由 Mute 属性表达（对齐原生设备，
+//   静音时音量条保持原位）。探针则转为回归监控：
+//   · mutedScalarReads 仍是「静音态读标量」的次数 —— 暴露面有多大；
+//   · zeroWritesWhileMuted / zeroWritesAfterMutedRead 改完后再涨，说明还有客户端
+//     拿着旧的 0 在写，需要继续追 pid。
+static inline uint64_t MuteProbeNowNanos(void)
+{
+    static mach_timebase_info_data_t tb;
+    if (tb.denom == 0) mach_timebase_info(&tb);
+    return mach_absolute_time() / (tb.denom ? tb.denom : 1) * tb.numer;
+}
+
+static void RecordMutedScalarRead(void)
+{
+    if (gIODiag == NULL) return;
+    __atomic_add_fetch(&gIODiag->muteProbe.mutedScalarReads, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&gIODiag->muteProbe.lastMutedReadHostTime,
+                     MuteProbeNowNanos(), __ATOMIC_RELAXED);
+}
+
+static void RecordZeroWrite(Float32 v, pid_t pid, bool wasMuted)
+{
+    if (gIODiag == NULL || v > kVolumeEpsilon) return;
+    const uint64_t nowNs = MuteProbeNowNanos();
+    __atomic_add_fetch(&gIODiag->muteProbe.zeroWrites, 1, __ATOMIC_RELAXED);
+    if (wasMuted)
+        __atomic_add_fetch(&gIODiag->muteProbe.zeroWritesWhileMuted, 1, __ATOMIC_RELAXED);
+    const uint64_t lastRead = __atomic_load_n(&gIODiag->muteProbe.lastMutedReadHostTime,
+                                              __ATOMIC_RELAXED);
+    if (lastRead != 0 && nowNs >= lastRead && (nowNs - lastRead) <= kMutedReadWindowNanos)
+        __atomic_add_fetch(&gIODiag->muteProbe.zeroWritesAfterMutedRead, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&gIODiag->muteProbe.lastZeroWriteHostTime, nowNs, __ATOMIC_RELAXED);
+    __atomic_store_n(&gIODiag->muteProbe.lastZeroWritePid, (uint32_t)pid, __ATOMIC_RELAXED);
+    __atomic_store_n(&gIODiag->muteProbe.lastZeroWriteWasMuted, wasMuted ? 1u : 0u, __ATOMIC_RELAXED);
+}
+
 // 返回 true 表示状态真的变了（调用方据此决定 ShmPublishVolume + NotifyVolumeChanged）
 static bool SetVolumeScalarIdempotent(Float32 v, pid_t pid)
 {
@@ -682,14 +727,43 @@ static bool SetVolumeScalarIdempotent(Float32 v, pid_t pid)
     if (v > 1.0f) v = 1.0f;
 
     bool dirty = false;
+    bool wasMuted = false;
     pthread_mutex_lock(&gLock);
     const Float32 old = (Float32)gState.volume;
-    if (fabsf(v - old) > kVolumeEpsilon)
+    wasMuted = gState.muted;
+
+    // P1-11：静音态写 0 一律视为「技术性归零」，不动真实音量。
+    //
+    // 真机残留：改完 P1-10 后静音态 0 值写入从 5 次降到 1 次，且**0 次伴随读后写**
+    // （zeroWritesAfterMutedRead=0）。那 1 次来自 ControlCenter 拖滑块 —— 它会先写一个
+    // 0 再写目标值（防爆音），随后写回 0.5260。也就是说它不是在回写我们的读数，
+    // 只是路过 0。但对 gState.volume 来说，路过一次就把音量烧平了。
+    //
+    // 判断依据：静音下「把滑块拖到 0」的意图本来就等价于静音本身，没有额外信息量；
+    // 而技术性归零一旦落到 volume 上，解除静音就是彻底无声。所以直接吸收。
+    // 正常调音量不受影响：拖动的中间值都 > 0，会先解除静音、再逐步设值。
+    if (wasMuted && v <= kVolumeEpsilon)
+    {
+        pthread_mutex_unlock(&gLock);
+        RecordVolumeWrite(pid, v, false);
+        RecordZeroWrite(v, pid, true);
+        CountAbsorbedWrite();
+        return false;
+    }
+
+    const bool changed = (fabsf(v - old) > kVolumeEpsilon);
+    if (changed)
     {
         gState.volume = v;
         dirty = true;
     }
-    if (gState.muted && v > 0.0f)      // 调音量即解除静音，与系统行为一致
+    // 调音量即解除静音，与系统行为一致 —— 但只有「值真的变了」才算用户调音量。
+    //
+    // P1-10 的必然后果：静音时标量读回的是保留音量（不再读 0），HAL Reconcile 会把
+    // 这个值原样写回来。若沿用老条件（muted && v > 0 就解静音），HAL 一次回读就能把
+    // 静音解开 —— 把「读成 0 被烧音量」换成「读成真值被解静音」，等于换个方式翻车。
+    // 收紧后：同值写入一律视为回声（已被幂等吸收、不广播），静音保持。
+    if (gState.muted && changed && v > 0.0f)
     {
         gState.muted = false;
         dirty = true;
@@ -697,6 +771,7 @@ static bool SetVolumeScalarIdempotent(Float32 v, pid_t pid)
     pthread_mutex_unlock(&gLock);
 
     RecordVolumeWrite(pid, v, false);
+    RecordZeroWrite(v, pid, wasMuted);   // P1-9：只记「0 值写入」，不改行为
     if (!dirty) CountAbsorbedWrite();
     return dirty;
 }
@@ -1593,7 +1668,20 @@ static OSStatus Driver_GetPropertyData(AudioServerPlugInDriverRef inDriver,
                     RETURN_DATA(&kBufferFrameSizeRange, sizeof(kBufferFrameSizeRange));
                 case kAudioDevicePropertyVolumeScalar:
                 {
-                    Float32 v = gState.muted ? 0.0f : (Float32)gState.volume;
+                    // P1-10：静音时不再把标量读成 0，只由 Mute 属性表达静音。
+                    //
+                    // P1-9 的探针把这件事证成了事实：真机上 ControlCenter.app 在静音态
+                    // 写下 0（5 次 0 值写入全部落在静音态，最近一次 pid=1299），而
+                    // A 段自测里「读到 0 再写回 0」直接把 Decibels 从 -6.02 打到 -96.00
+                    // —— 即 gState.volume 真被烧成 0，之后解除静音就是彻底无声。
+                    //
+                    // 改为返回保留音量后，客户端读到的是 0.5897 而不是 0，
+                    // 它做任何「读-改-写」都不会再把音量归零。
+                    // 注意：IO 增益仍然按静音归零（见 ShmPublishVolume），
+                    // 所以这里改的只是「对外报告的值」，不是「真正有没有声音」。
+                    const bool muted = gState.muted;
+                    if (muted) RecordMutedScalarRead();
+                    Float32 v = (Float32)gState.volume;
                     RETURN_DATA(&v, sizeof(v));
                 }
                 case kAudioDevicePropertyVolumeDecibels:
@@ -1651,7 +1739,15 @@ static OSStatus Driver_GetPropertyData(AudioServerPlugInDriverRef inDriver,
                 case kAudioControlPropertyElement:
                     { AudioObjectPropertyElement v = kAudioObjectPropertyElementMain; RETURN_DATA(&v, sizeof(v)); }
                 case kAudioLevelControlPropertyScalarValue:
-                    { Float32 v = gState.muted ? 0.0f : (Float32)gState.volume; RETURN_DATA(&v, sizeof(v)); }
+                {
+                    // P1-10：与设备级一致 —— 静音不体现在标量值上，只体现在 Mute 属性。
+                    // 客户端若靠 scalar == 0 判断静音会失准，但这是 CoreAudio 的既有语义
+                    // （原生设备静音时音量条保持原位），靠 0 判断本就不是正确做法。
+                    const bool muted = gState.muted;
+                    if (muted) RecordMutedScalarRead();
+                    Float32 v = (Float32)gState.volume;
+                    RETURN_DATA(&v, sizeof(v));
+                }
                 case kAudioLevelControlPropertyDecibelValue:
                     { Float32 v = ScalarToDecibels((Float32)gState.volume); RETURN_DATA(&v, sizeof(v)); }
                 case kAudioLevelControlPropertyDecibelRange:

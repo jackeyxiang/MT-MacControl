@@ -103,6 +103,13 @@ echo "--- 构建音量工具 build/machead-volume ---"
 clang -o "$ROOT/build/machead-volume" "$ROOT/driver/machead-volume.c" \
       -framework CoreAudio -framework CoreFoundation -Wall -Wextra -O2
 
+echo "--- 构建静音读值探针 build/mute-probe ---"
+# 为什么需要它：静音时 VolumeScalar 读成 0、Decibels 读成真实值，这个不对称会不会被
+# 客户端「读-改-写」回来，只能从客户端侧观察。它既能读三条路径，也能故意模拟
+# 一个回声客户端（--echo-back），用来证明驱动的探针计数器真的有效。
+clang -o "$ROOT/build/mute-probe" "$ROOT/driver/mute-probe.c" \
+      -framework CoreAudio -framework CoreFoundation -Wall -Wextra -O2
+
 echo "--- 构建物理回录探针 build/phys-probe ---"
 # 为什么需要：CoreAudio 只能证明「帧被设备 IO 线程取走」，证明不了「空气里有声」。
 # 中间还隔着 DP 音频解码、显示器 line-out、外接音箱电源与旋钮。
