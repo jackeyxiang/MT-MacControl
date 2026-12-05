@@ -73,10 +73,16 @@ CLI 直接访问 DDC/CI，不要求 MacHead 主程序正在运行。
   - **混合亮度调光（对齐 MonitorControl combined brightness）**：滑块 0–50% 走 Gamma 软件调光（连续、可到全黑），50–100% 才走 DDC 硬件背光。DDC 回读归一化值经 `joinBrightness()` 反推为滑块值，低段 DDC 恒为 0 时用持久化值还原；DDC 最大值限幅 100（`DDC_MAX_DETECT_LIMIT`），Gamma 系数直接取归一化值（去掉 0.15 下限），因此滑块 0% 能真正全黑、低亮区线性灵敏。纯 DDC 硬件背光有物理下限（多数屏最低仍 15–30%），这是原先"拖到底也不黑、低段不灵敏"的根因。
   - **写入合并（对齐 MonitorControl `writeDDCNextValue` / `asyncPerformWriteDDCValues`）**：滑块拖动每帧调用 setBrightness/setVolume，若每次都往串行队列塞完整写入任务，DDC 的 I2C 延时会堆积 → 亮度延迟、音量排在后面"没反应"。改为只更新"最新值槽位"，写入任务执行时取槽位最新值，与上次写入值相同则跳过；refresh 回读后同步缓存避免误判。音量写入后回读真实设备音量校正 UI，避免滑块卡在乐观假值。
   - **Gamma 低段回读修正**：滑块 <50% 时 DDC 恒写 0，但部分显示器（如 Dell P2415Q）会忽略 0 并把当前亮度当满值回报，`joinBrightness()` 若用该回读会把 UI 跳回 100%。修正为低段无条件采用持久化滑块值，只有 DDC 硬件段才用回读反推 —— 解决"刷新一下滑块跳到最大、实际亮度没变"。
-  - **音量按声音出口动态选通道**：每次 refresh 检查默认输出设备是否暴露可写 `VolumeScalar`，据此选通道（eqMac 开/关会切换默认输出，必须动态判断）：
-    - 默认输出**无** VolumeScalar（DP/HDMI 显示器直通，如 `DELL P2415Q`）→ 走 **DDC VCP `0x62`**，直接调显示器喇叭音量，这是标准通道，**无需 eqMac 驱动**。实测写 30/60/90 回读一致。
-    - 默认输出**有** VolumeScalar（eqMac 虚拟设备 / USB 声卡 / 内置扬声器）→ 走 **CoreAudio**，控制该设备的音量。
-    - 修复历史教训：曾因 eqMac 场景把 DDC 音量彻底移除，导致退出 eqMac 后无任何通道；也曾在默认设备有 VolumeScalar 时误走 DDC。现在两者按出口自动切换。UI 提示会标明当前通道与设备名。
+  - **DDC 亮度回读可信度判定（补上 50% 分段点这一档）**：`brightnessSwitchPoint = 0.5`，而 `splitBrightness(0.5).ddc = 0` —— 上面那条保护用的是 `saved < 0.5`，滑块恰好停在 50%（以及任何 ≥50% 的值）时管不到，回读满值经 `joinBrightness` 反推直接得 1.0，用户看到"点刷新亮度条 100%，屏幕其实没变"。现在把「上次真正写下去的硬件值」与回读比较，差 > `ddcTrustTolerance`(0.25) 就判定这块屏回读不可信，改用本地缓存值（`lastKnownBrightness`，只由用户拖动、可信回读、restoreSaved 写入），detail 显示 `DDC/CI（缓存值）`；DDC 回读彻底失败时也用缓存值，不再继承 `buildShells()` 的默认 1.0。另：`refresh()` 发布前按 id 合并上一轮 brightness/volume/mute，消除 DDC I2C 回读 100~300ms 窗口内滑块先闪 100% 再回落的观感。
+  - **音量按「声音出口」动态选通道**（`preferDDCVolume()`，每次写入当下也重新判定，防止捕获的旧 state 在 eqMac 切换后过期）。**通道只由声音从哪出决定，绝不由 DDC 能否回读决定**：
+    - 默认输出**有** VolumeScalar（eqMac 虚拟设备 / USB 声卡 / 内置扬声器）→ 走 **CoreAudio**，控制该设备的音量。声音不走显示器喇叭，DDC 音量与之无关。
+    - 默认输出**无** VolumeScalar（DP/HDMI 显示器直通，声音走显示器喇叭）→ **只能走 DDC VCP `0x62`**，这是唯一能改变实际音量的通道。
+    - **DDC 通道禁止回读校正**：回读值滞后或恒 0 时校正会把刚拖好的滑块错误拉回，用户以为"没效果"。只有 CoreAudio 通道做回读校正（防 eqMac/声音面板改写）。
+  - **音量代理（解决 DELL 无 DDC 音量通道）**：实测确认 DELL P2415Q 的 DDC 音量**读写都不通**——`write(command:.volume)` 返回 `true` 只是 I2C 事务成功，显示器并未执行（写入静音+音量0 后用户确认声音毫无变化）。DP 直通又无 VolumeScalar，eqMac 退出后**软件层面没有可控音量通道**。
+    - eqMac 之所以有效，是因为它自建虚拟音频设备（AudioServerPlugin 用户态驱动）：系统声音先进虚拟设备（有软件音量），再转发到真实输出。这属于系统级驱动工程，非普通 App 功能，本项目不内置。
+    - 轻量替代「音量代理」：`DisplayControlManager.volumeProxyEnabled`（默认开，UI 可关）。当 DDC 音量回读失败且默认输出无 VolumeScalar 时，UI 标记 `volumeProxyPending` 并提示"拖滑块将切换声音到可写设备"；**用户首次拖滑块时**才调用 `activateVolumeProxy()` 把默认输出切到内置扬声器（`AudioObjectSetPropertyData(kAudioHardwarePropertyDefaultOutputDevice)`，实测 OSStatus=0 立即生效），随后音量走 CoreAudio 控制该设备。不在 refresh 时偷偷切，避免无端改变声音出口。
+    - 代价：声音出口从显示器喇叭变为内置扬声器（本机即 MacBook 扬声器），但音量滑块真正可用。这是无需虚拟驱动即可让音量可控的唯一方式。
+    - 修复历史教训：①曾因 eqMac 场景把 DDC 音量移除导致退出后无通道；②曾在默认设备有 VolumeScalar 时误走 DDC；③曾因"DDC 回读失败"回退 CoreAudio 但未切出口（声音仍走显示器）→ 没效果；④曾以为"回读失败=只写不读、写入有效"，实测证明 DELL 写入也无效。最终方案：DDC 可读走 DDC，不可读走音量代理（切出口+CoreAudio）。
 - `Sources/DisplayControlView.swift`、`WebServer.swift`、`Dashboard.html`、`main.swift`
   - 分别为菜单栏 / 偏好设置 UI、HTTP API、Web 控制台、CLI 提供入口。
 
@@ -135,6 +141,21 @@ swift -e 'import CoreAudio; var a=AudioObjectPropertyAddress(mSelector:kAudioDev
 - 写入合并 + 音量回读校正验证（同日 21:20）：音量 `volume all 55` 后 CoreAudio 真实设备 scalar=0.55（写入落到目标设备）；亮度 0/30/50/80/100% 逐档回读一致；测试后恢复 42%/31%。用户现象"亮度延迟、音量没反应（Dell 36% vs 内置屏 45%）"根因为写入任务堆积 + UI 乐观值未回读校正，已修复。
 - 低段回读 + 音量通道修正验证（同日 21:45）：亮度写入 0/15/30/49/50/75/100% 后跨进程刷新回读逐档一致，Gamma 低段不再跳 100%；音量 `volume all 47` 后 CoreAudio 回退设备 scalar=0.47。用户装 eqMac 后其音量旋钮生效，但 MacHead 无效 —— 根因为 eqMac 虚拟设备有 VolumeScalar，旧逻辑却判定走 DDC。测试后恢复 42%/31%。
 - 动态音量通道验证（同日 22:00）：DDC 探针实测 PHL 272P7V 音量写 30/60/90 回读全部一致，证明 DP 显示器支持 VCP `0x62`。改为按默认输出动态选通道后，本机默认输出 PHL（无 VolumeScalar）走 DDC：`volume 2 65` → 显示器 VCP=65、`displays` 回读 65%，同时内置扬声器保持 0.31 不变（未误写系统音量）；独立探针确认 VCP=31（恢复后）。用户场景：eqMac 开→默认输出为 eqMac 虚拟设备→走 CoreAudio；eqMac 关→默认输出为 Dell 物理屏→走 DDC，两种情况均可控。
+- eqMac 退出场景回归修复（同日 23:10）：用户实测 eqMac 退出后音量控制"完全没效果"。根因是上一版引入的 `ddcVolumeIfAvailable(for:)` 把 DDC 回读失败误判为通道不可用，回退 CoreAudio 只调内置扬声器，而声音实际走 DELL 显示器喇叭。修复为 `preferDDCVolume()` 只看声音出口：
+  - 基线：默认输出 `DELL P2415Q`（device 113，`settable=false`、`vol=nil`）；`machead ddc` 四项全"读取失败"；内置扬声器 scalar=0.0079。
+  - **DDC 通道实测**：`volume 2 65` → 日志"匹配到 Apple Silicon 显示器服务"（确认走 DDC）、`displays` 回读 65%、内置扬声器**保持 0.0079 不变**（未误写 CoreAudio）；`mute 2` 两次同样走 DDC 且系统音量不变。
+  - 后续推翻（同日 07:33）：直接调用 `DDCControl.write(command:.volume, value:0)` 并写静音，返回值均 `true`，但用户亲耳确认**声音毫无变化**。证明 DELL 的 DDC 音量是**读写都不通**，不是"只写不读"。上一条"回读失败不代表写入无效"的结论被推翻。
+  - 通用二进制（arm64 + x86_64）重新构建通过，零错误零警告。
+
+- 音量代理端到端验证（12-04 07:43）：确认 DELL DDC 音量完全不可控后，实现轻量音量代理（切默认输出到可写设备）：
+  - 切换可行性：程序调用 `AudioObjectSetPropertyData(kAudioHardwarePropertyDefaultOutputDevice)` 返回 OSStatus=0，默认输出从 `DELL P2415Q(115)` 切到 `MacBook Air扬声器(92)`，可逆。
+  - **端到端**：基线默认输出 `DELL P2415Q(115)` vol=0.000 → 执行 `volume 2 65` → 默认输出自动变 `MacBook Air扬声器(92)` 且 vol=**0.650**、`displays` 回读 65%；`mute 2` 切换后系统静音属性=0（正常）。测试后已恢复默认输出到 DELL。
+  - 结论：音量代理让滑块真正生效（代价是声音出口变内置扬声器）。eqMac 开启分支（有 VolumeScalar → CoreAudio）未改动。
+
+- 音量写入幂等 + 亮度刷新回归（12-05 20:53，用户真机确认）：
+  - 音量：`iodiag` v4 溯源出 `ControlCenter.app`(282 次) 与 `MacHead.app`(48 次) 两个写入者，`coreaudiod(host)` 仅启动 2 次；20 秒被动采样写入数 332→332、音量 0.545 不动，证明**没有常驻自发写入者**，0.0625↔0.120 只在两个 UI 同时写时出现。驱动改为写入幂等（`|Δ|≤1e-6` 只记账不广播），真机 `mh-verify-p18.sh` A 段通过：连续写同值第二次 `absorbed +1`，音量不变。
+  - 亮度：用户点刷新后滑块跳 100%、屏幕实际未变。根因为 50% 分段点未覆盖 + 回读失败继承默认 1.0 + 刷新瞬间 shells 覆盖。修复后用户逐档验证 **50% / 20% / 90% 三次点刷新全部保持原位、无 100% 闪烁**。
+  - 回归：`driver-smoke` 120 项、`ring-selftest` 43 项全绿；`./build.sh` 通用二进制构建通过。
 
 ## 7. 版权与致谢
 
