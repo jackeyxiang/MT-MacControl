@@ -27,6 +27,20 @@
  *                    用来看临界区是否还在"几微秒"量级；换算：
  *                    ticks / mach_timebase_info.denom * numer = 纳秒。
  *                    它也是将来若要开启 chunk>1 聚合的余量依据。
+ *
+ * v4 追加（2026-12-05，P1-7：音量写入者溯源）：
+ *   volWriters —— 谁在写虚拟设备的音量。现场观察到的现象是「设备音量在 0.0625
+ *                 与 0.120 之间反复跳」「控制中心滑块偶尔自己跳最大」，但 HAL 不告诉
+ *                 我们是谁写的，只能靠猜。
+ *                 实现依据：AudioServerPlugIn DriverInterface::SetPropertyData 带有
+ *                 `inClientProcessID`（pid_t，0 表示 HAL 自己代写）。驱动据此
+ *                 proc_pidpath 解析可执行文件，按进程聚合成最多 6 个槽位。
+ *                 用途：下次「声音突然变小 / 滑块跳变」直接指到具体进程，不必再猜。
+ *
+ * P1-8（2026-12-05，写入幂等）不改布局、不改版本号，只把 v4 的 `_reserved` 复用成
+ *   volWriters.absorbedWrites：驱动对「值没变」的写入不再 ShmPublish + PropertiesChanged，
+ *   只把这个计数 +1。它衡量的是「有多少次写入是 HAL/客户端的回声」——这个数越高，
+ *   说明广播→回读→再写的回环越重，也正是滑块来回跳的放大器。
  */
 #ifndef MACHEAD_IODIAG_H
 #define MACHEAD_IODIAG_H
@@ -35,7 +49,30 @@
 
 #define kMacHeadIODiagPath "/tmp/com.machead.iodiag"
 #define kMacHeadIODiagMagic 0x4D484944u  // 'MHID'
-#define kMacHeadIODiagVersion 3u
+#define kMacHeadIODiagVersion 4u
+
+// 音量写入者表（v4）。槽位按「可执行文件名哈希」聚合，同进程换 pid 仍归一。
+#define kVolWriterSlots 6
+#define kVolPathLen     48
+
+typedef struct {
+    volatile uint64_t count;          // 该进程写入次数
+    volatile uint64_t lastHostTime;   // 最近一次写入的时刻（mach 绝对时基）
+    volatile uint32_t lastPid;
+    volatile uint32_t pathHash;       // FNV-1a(path)，用于聚合与去重
+    volatile float    lastValue;      // 最近写入的标量音量（静音写入时是当时的音量）
+    volatile uint32_t lastMuted;      // 最近一次是否写的是静音属性（0 = 写音量，1 = 写静音）
+    char              path[kVolPathLen];
+} MacHeadVolWriter;
+
+typedef struct {
+    volatile uint64_t totalWrites;    // 所有客户端的音量/静音写入总次数
+    volatile uint32_t usedSlots;
+    // v4 布局占位（原本 _reserved）。P1-8 起复用为「被吸收的回声写入数」：
+    // 写入值与当前状态一致，只记账、不发布、不广播。尺寸不变，旧读取器不受影响。
+    volatile uint32_t absorbedWrites;
+    MacHeadVolWriter  slots[kVolWriterSlots];
+} MacHeadVolWriters;
 
 // 10 种 IO 操作，索引即数组下标
 enum {
@@ -64,6 +101,9 @@ typedef struct {
     volatile uint64_t maxHoldTicks;      // v3
     volatile uint32_t magic;
     volatile uint32_t version;
+    // v4 追加在 magic/version 之后：这样 v1~v3 的读取器按固定偏移读 magic/version
+    // 仍然成立，旧工具遇到 v4 文件不会误判成「不是 MacHead 的诊断文件」。
+    MacHeadVolWriters volWriters;        // v4
 } MacHeadIODiag;
 
 // 把 HAL 的 four-char operationID 映射到数组下标；未知返回 kIODiag_Count

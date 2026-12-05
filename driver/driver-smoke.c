@@ -662,6 +662,23 @@ int main(int argc, char** argv)
     st = iface->StopIO(driver, devID, 1);
     CHECK(st == noErr, "StopIO 成功（收尾）");
 
+    // === v4 音量写入者溯源：用真实 pid 写一次 ===
+    // 前面所有音量用例都以 pid=0 调用（= 宿主代写），只能验证"记录本身"；
+    // 这一条用本进程真实 pid，验证 proc_pidpath 解析与按进程聚合确实通了。
+    printf("  -- v4 音量写入者 --\n");
+    {
+        addr.mSelector = kAudioDevicePropertyVolumeScalar;
+        Float32 vSelf = 0.42f;
+        st = iface->SetPropertyData(driver, devID, getpid(), &addr, 0, NULL,
+                                    sizeof(vSelf), &vSelf);
+        CHECK(st == noErr, "以真实 pid 写入音量成功");
+
+        // P1-8：再写一次完全相同的值 —— 必须被幂等吸收（noErr，但不发布不广播）
+        st = iface->SetPropertyData(driver, devID, getpid(), &addr, 0, NULL,
+                                    sizeof(vSelf), &vSelf);
+        CHECK(st == noErr, "重复写同值仍返回 noErr（幂等路径不报错）" );
+    }
+
     // === v3 争用探针：方案 A 之后锁已无非实时持有者，overlapEvents 必须为 0 ===
     // 这一项同时验证两件事：StartIO/StopIO 在正常边界不会误报"撞上实时线程"，
     // 以及 WriteMix 确实在记持锁耗时（maxHoldTicks > 0 说明埋点接上了）。
@@ -695,6 +712,37 @@ int main(int argc, char** argv)
                 CHECKF(dg->doCalled[kIODiag_WriteMix] > 0,
                        "WriteMix doCalled 增长（%llu 次）",
                        (unsigned long long)dg->doCalled[kIODiag_WriteMix]);
+
+                // v4：音量写入者溯源
+                CHECKF(dg->version >= 4u, "诊断布局为 v4（实测 v%u）", dg->version);
+                CHECKF(dg->volWriters.totalWrites > 0,
+                       "音量/静音写入已被记录（%llu 次）",
+                       (unsigned long long)dg->volWriters.totalWrites);
+                {
+                    // 用真实 pid 写入的那一次必须被解析成可执行文件名，
+                    // 而不是退回 "pid NNNN"（那说明 proc_pidpath 没成功）。
+                    int found = 0;
+                    char name[kVolPathLen + 1];
+                    for (uint32_t i = 0; i < dg->volWriters.usedSlots && i < (uint32_t)kVolWriterSlots; i++)
+                    {
+                        const MacHeadVolWriter* w = &dg->volWriters.slots[i];
+                        memcpy(name, (const void*)w->path, kVolPathLen);
+                        name[kVolPathLen] = '\0';
+                        if ((pid_t)w->lastPid == getpid() && strstr(name, "driver-smoke") != NULL)
+                            found = 1;
+                    }
+                    CHECKF(found, "真实 pid 被解析成可执行文件名（共 %u 个槽位）",
+                           (unsigned)dg->volWriters.usedSlots);
+                }
+                // P1-8：回声必须被吸收。上面显式重复写过同值，这里至少要有 1 次。
+                CHECKF(dg->volWriters.absorbedWrites >= 1,
+                       "重复写入被幂等吸收（absorbed=%u / 总写入=%llu）",
+                       (unsigned)dg->volWriters.absorbedWrites,
+                       (unsigned long long)dg->volWriters.totalWrites);
+                CHECKF(dg->volWriters.absorbedWrites < dg->volWriters.totalWrites,
+                       "并非所有写入都被吸收（生效=%llu）",
+                       (unsigned long long)(dg->volWriters.totalWrites
+                                            - dg->volWriters.absorbedWrites));
                 munmap(dg, sizeof(MacHeadIODiag));
             }
             close(dfd);

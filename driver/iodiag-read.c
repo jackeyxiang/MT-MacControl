@@ -40,7 +40,17 @@ static const char* kOpNames[] = {
 };
 
 // 各版本布局：字段偏移与总长度（顺序：base 数组 → v2 三计数 → v3 两计数 → magic/version）
-enum { kBaseEnd = 320, kV2End = 352, kV3End = 368 };
+enum { kBaseEnd = 320, kV2End = 352, kV3End = 368, kV4End = 864 };
+
+// v4 音量写入者表：紧接 magic/version 之后（368 起），槽位 80 字节
+enum {
+    kVolTotalOff  = 368,
+    kVolUsedOff   = 376,
+    kVolAbsorbedOff = 380,   // P1-8：值未变化、被幂等吸收的回声写入数（原 _reserved）
+    kVolSlotsOff  = 384,
+    kVolSlotSize  = 80,
+    kVolSlotPath  = 32,     // 槽内：count(8) lastHostTime(8) pid(4) hash(4) value(4) mute(4) path(48)
+};
 
 static uint64_t Rd64(const void* p, size_t off)
 {
@@ -86,7 +96,8 @@ int main(int argc, char** argv)
     const size_t mapSize = (size_t)st.st_size;
     size_t magicOff;
     unsigned layoutVer;
-    if (mapSize >= kV3End)      { layoutVer = 3; magicOff = 360; }
+    if (mapSize >= kV4End)      { layoutVer = 4; magicOff = 360; }
+    else if (mapSize >= kV3End) { layoutVer = 3; magicOff = 360; }
     else if (mapSize >= kV2End) { layoutVer = 2; magicOff = 344; }
     else                        { layoutVer = 1; magicOff = 320; }
 
@@ -159,6 +170,38 @@ int main(int argc, char** argv)
         holdNs = Rd64(d, 352) / (tb.denom ? tb.denom : 1) * tb.numer;
     }
 
+    // v4：音量写入者表。JSON 报「最近一次是谁写的」——排查「刚才是谁把音量改了」
+    // 时，最近一次比写次总数有用得多（宿主 coreaudiod 自身的代写次数通常最多）。
+    const int hasV4 = (layoutVer >= 4);
+    uint64_t volTotal = 0, volAbsorbed = 0;
+    uint32_t volUsed = 0, volTopPid = 0, volTopMute = 0;
+    float    volTopValue = 0.0f;
+    char     volTopName[kVolPathLen + 1];
+    memset(volTopName, 0, sizeof(volTopName));
+    if (hasV4)
+    {
+        volTotal = Rd64(d, kVolTotalOff);
+        volUsed  = Rd32(d, kVolUsedOff);
+        volAbsorbed = Rd32(d, kVolAbsorbedOff);
+        uint64_t newest = 0;
+        for (uint32_t i = 0; i < volUsed && i < (uint32_t)kVolWriterSlots; i++)
+        {
+            const size_t base = (size_t)kVolSlotsOff + (size_t)i * kVolSlotSize;
+            const uint64_t last = Rd64(d, base + 8);
+            if (last == 0 || last < newest) continue;
+            newest = last;
+            volTopPid = Rd32(d, base + 16);
+            const uint32_t vb = Rd32(d, base + 24);
+            memcpy(&volTopValue, &vb, sizeof(volTopValue));
+            volTopMute = Rd32(d, base + 28);
+            memcpy(volTopName, (const char*)d + base + kVolSlotPath, kVolPathLen);
+            volTopName[kVolPathLen] = '\0';
+        }
+        // JSON 里要转义：文件名理论上不含引号/反斜杠，但不值得赌
+        for (char* c = volTopName; *c != '\0'; c++)
+            if (*c == '"' || *c == '\\') *c = '_';
+    }
+
     const uint64_t willAsked = Rd64(d, (size_t)kIODiag_WriteMix * 8);
     const uint64_t willTrue  = Rd64(d, 80 + (size_t)kIODiag_WriteMix * 8);
     const uint64_t doCalled  = Rd64(d, 160 + (size_t)kIODiag_WriteMix * 8);
@@ -171,7 +214,10 @@ int main(int argc, char** argv)
                "\"ringOverrun\":%llu,\"overlapEvents\":%llu,\"maxHoldNs\":%llu,"
                "\"writeFrame\":%llu,\"readFrame\":%llu,\"lagFrames\":%llu,\"underrun\":%llu,"
                "\"ioRunning\":%u,\"buffer\":%u,\"period\":%u,\"volume\":%.3f,"
-               "\"startIO\":%u,\"stopIO\":%u,\"cb\":%llu}\n",
+               "\"startIO\":%u,\"stopIO\":%u,\"cb\":%llu,"
+               "\"volWrites\":%llu,\"volAbsorbed\":%llu,\"volApplied\":%llu,"
+               "\"volWriterPid\":%u,\"volWriterName\":\"%s\","
+               "\"volWriterValue\":%.4f,\"volWriterMute\":%u}\n",
                ver, layoutVer,
                (unsigned long long)willAsked, (unsigned long long)willTrue,
                (unsigned long long)beginCal, (unsigned long long)doCalled,
@@ -181,7 +227,11 @@ int main(int argc, char** argv)
                (unsigned long long)wf, (unsigned long long)rf,
                (unsigned long long)lag, (unsigned long long)under,
                running, buf, period, (double)vol,
-               startIO, stopIO, (unsigned long long)cb);
+               startIO, stopIO, (unsigned long long)cb,
+               (unsigned long long)volTotal, (unsigned long long)volAbsorbed,
+               (unsigned long long)(volTotal > volAbsorbed ? volTotal - volAbsorbed : 0),
+               volTopPid, volTopName,
+               (double)volTopValue, volTopMute);
         munmap(d, mapSize);
         return 0;
     }
@@ -243,6 +293,58 @@ int main(int argc, char** argv)
     {
         printf("\n⚠️ 诊断文件是布局 v%u（旧驱动）：没有 overlap / maxHold 探针\n", layoutVer);
     }
+
+    if (layoutVer >= 4)
+    {
+        printf("\n[音量写入者] 累计 %llu 次（按进程聚合，最多 %d 个）\n",
+               (unsigned long long)volTotal, kVolWriterSlots);
+        printf("             其中 %llu 次是回声（值没变、被幂等吸收，未广播）；真正生效 %llu 次\n",
+               (unsigned long long)volAbsorbed,
+               (unsigned long long)(volTotal > volAbsorbed ? volTotal - volAbsorbed : 0));
+        if (volTotal == 0)
+        {
+            printf("            → 还没人写过音量/静音属性\n");
+        }
+        else
+        {
+            static mach_timebase_info_data_t tb2;
+            if (tb2.denom == 0) mach_timebase_info(&tb2);
+            const uint64_t nowT = mach_absolute_time();
+            for (uint32_t i = 0; i < volUsed && i < (uint32_t)kVolWriterSlots; i++)
+            {
+                const size_t base = (size_t)kVolSlotsOff + (size_t)i * kVolSlotSize;
+                const uint64_t cnt = Rd64(d, base);
+                if (cnt == 0) continue;
+                const uint64_t last = Rd64(d, base + 8);
+                const uint32_t pid = Rd32(d, base + 16);
+                const uint32_t vb = Rd32(d, base + 24);
+                const uint32_t isMute = Rd32(d, base + 28);
+                float val = 0.0f;
+                memcpy(&val, &vb, sizeof(val));
+                char name[kVolPathLen + 1];
+                memcpy(name, (const char*)d + base + kVolSlotPath, kVolPathLen);
+                name[kVolPathLen] = '\0';
+                double ago = 0.0;
+                if (last != 0 && nowT >= last)
+                    ago = (double)(nowT - last) * (double)tb2.numer
+                          / (double)(tb2.denom ? tb2.denom : 1) / 1e9;
+                // 注意口径：静音分支记的是「写静音那一刻的音量快照」，不是 mute 值本身
+                if (isMute)
+                    printf("   %-24s pid=%-6u 次数=%-5llu 最近=%8.1fs 前  静音开关(当时音量=%.4f)\n",
+                           name, pid, (unsigned long long)cnt, ago, (double)val);
+                else
+                    printf("   %-24s pid=%-6u 次数=%-5llu 最近=%8.1fs 前  音量=%.4f\n",
+                           name, pid, (unsigned long long)cnt, ago, (double)val);
+            }
+            if (volTopPid == 0)
+                printf("            → 最近一次来自 host（pid=0）：HAL 在代客户端转发，"
+                       "没透传 pid；此时只能知道是 coreaudiod 代写\n");
+        }
+    }
+
+    if (layoutVer < 4)
+        printf("\n[音量写入者] 当前布局 v%u 不含该表（旧驱动）—— 装 v4 驱动后才能看谁在写音量\n",
+               layoutVer);
 
     if (!haveRing)
     {

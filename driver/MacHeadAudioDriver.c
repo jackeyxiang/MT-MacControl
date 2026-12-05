@@ -27,6 +27,7 @@
 #include <errno.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <libproc.h>
 
 #include "MacHeadSharedMemory.h"
 #include "MacHeadIODiag.h"
@@ -423,6 +424,121 @@ static void IODiagAttach(void)
     __atomic_store_n(&gIODiag->version, kMacHeadIODiagVersion, __ATOMIC_RELAXED);
 }
 
+// === P1-7：音量写入者溯源 ===
+//
+// 现场症状：虚拟设备音量在 0.0625 与 0.120 之间反复跳（-24dB 与 -18dB），控制中心
+// 滑块偶尔自己跳到最大，但驱动侧只能看到「值变了」，不知道是谁写的。
+//
+// 可靠依据：DriverInterface::SetPropertyData 带 inClientProcessID（pid_t）。
+//   - pid != 0  → 真实客户端进程，proc_pidpath 可解析出可执行文件
+//   - pid == 0  → HAL 自己代写（kAudioServerPlugInHostClientID 的约定）
+// 据此按「可执行文件名」聚合成最多 kVolWriterSlots 个槽位，写进诊断文件。
+static pthread_mutex_t gVolDiagLock = PTHREAD_MUTEX_INITIALIZER;
+
+static uint32_t Fnv1a32(const char* s)
+{
+    uint32_t h = 2166136261u;
+    for (; *s != '\0'; s++) { h ^= (uint32_t)(uint8_t)*s; h *= 16777619u; }
+    return h;
+}
+
+// "/Applications/QQMusic.app/Contents/MacOS/QQMusic" → "QQMusic.app"
+// "/usr/bin/afplay"                                 → "afplay"
+// 优先取 .app 名：同一条链路里 Contents/MacOS 下的可执行名往往不好认。
+static void VolWriterName(const char* full, char* out, size_t outSize)
+{
+    const char* app = strstr(full, ".app/");
+    if (app != NULL)
+    {
+        const char* start = app;
+        while (start > full && start[-1] != '/') start--;
+        size_t len = (size_t)(app - start) + 4;     // 含 ".app"
+        if (len >= outSize) len = outSize - 1;
+        memcpy(out, start, len);
+        out[len] = '\0';
+        return;
+    }
+    const char* base = strrchr(full, '/');
+    snprintf(out, outSize, "%s", (base != NULL) ? base + 1 : full);
+}
+
+// 非实时路径（HAL 命令线程），可以安全持锁；台账本身是几个原子写。
+static void RecordVolumeWrite(pid_t pid, Float32 value, Boolean isMute)
+{
+    if (gIODiag == NULL) return;
+
+    // 同一个 pid 的路径只解析一次：拖动滑块时属性会按刷新率持续被写，
+    // proc_pidpath 是系统调用，不能每帧都做。
+    static pid_t cachedPid = -1;
+    static char  cachedName[kVolPathLen];
+
+    char name[kVolPathLen];
+    memset(name, 0, sizeof(name));
+
+    pthread_mutex_lock(&gVolDiagLock);
+
+    if (pid == 0)
+    {
+        snprintf(name, sizeof(name), "coreaudiod(host)");
+    }
+    else if (pid == cachedPid)
+    {
+        memcpy(name, cachedName, sizeof(name));
+    }
+    else
+    {
+        char full[4096];
+        if (proc_pidpath(pid, full, sizeof(full)) <= 0)
+            // 进程可能已退出，或被沙箱/权限挡住；不臆测原因，只如实标注
+            snprintf(name, sizeof(name), "pid %d（路径不可得）", (int)pid);
+        else
+            VolWriterName(full, name, sizeof(name));
+        cachedPid = pid;
+        memcpy(cachedName, name, sizeof(cachedName));
+    }
+
+    const uint32_t hash = Fnv1a32(name);
+    MacHeadVolWriters* vw = &gIODiag->volWriters;
+    __atomic_add_fetch(&vw->totalWrites, 1, __ATOMIC_RELAXED);
+
+    uint32_t used = vw->usedSlots;
+    MacHeadVolWriter* s = NULL;
+    for (uint32_t i = 0; i < used && i < kVolWriterSlots; i++)
+    {
+        if (vw->slots[i].pathHash == hash) { s = &vw->slots[i]; break; }
+    }
+    if (s == NULL)
+    {
+        if (used < kVolWriterSlots)
+        {
+            s = &vw->slots[used];
+            vw->usedSlots = used + 1;      // 新槽位，下方 count==0 分支负责初始化
+        }
+        else
+        {
+            // 表满：覆盖「最久没写过」的槽位。持续写入的进程不会因此被挤掉。
+            s = &vw->slots[0];
+            for (uint32_t i = 1; i < kVolWriterSlots; i++)
+                if (vw->slots[i].lastHostTime < s->lastHostTime) s = &vw->slots[i];
+            s->count = 0;
+            s->lastHostTime = 0;
+        }
+    }
+    if (s->count == 0)
+    {
+        memset((void*)s->path, 0, sizeof(s->path));
+        memcpy((void*)s->path, name, sizeof(s->path));
+        s->pathHash = hash;
+    }
+    s->lastPid     = (uint32_t)pid;
+    s->lastValue   = value;
+    s->lastMuted   = isMute ? 1u : 0u;
+    s->lastHostTime = mach_absolute_time();
+    __atomic_add_fetch(&s->count, 1, __ATOMIC_RELAXED);
+
+    pthread_mutex_unlock(&gVolDiagLock);
+}
+
 static void ShmAttach(void)
 {
     if (gShm != NULL) return;
@@ -532,6 +648,75 @@ static Float32 DecibelsToScalar(Float32 inDecibels)
 {
     if (inDecibels <= -96.0f) return 0.0f;
     return powf(10.0f, inDecibels / 20.0f);
+}
+
+// === P1-8：音量写入幂等（治「滑块自己来回跳」）===
+//
+// P1-7 把「谁在写」查清楚了：ControlCenter.app（pid 1299，系统音量键/控制中心，
+// 走 1/16 网格）与 MacHead.app（pid 61191，自己的滑块/启动恢复，连续值）都在写同一
+// 个属性，coreaudiod(host) 只在启动时写 2 次。也就是说这是**两个 UI 各写各的**，
+// 不是驱动在自己抖。
+//
+// 但驱动在放大它：每一次 SetPropertyData（哪怕值一模一样）都会
+//   ShmPublishVolume() + PropertiesChanged()；
+// HAL 收到广播会做一次 Reconcile —— 按自己的曲线回读，必要时**再写回一次**。
+// 于是「A 写 → 广播 → HAL 回读 → 写回 → 广播 → B 写 …」可以一直拉锯。
+//
+// 幂等规则（只决定「要不要发布/广播」，诊断台账照旧记账）：
+//   1. |新值 - 旧值| <= 1e-6  → 回声，不发布、不广播，absorbedWrites++
+//   2. 静音状态下收到 >0 的音量 → 用户要解除静音，仍然发布/广播
+//   3. mute 布尔与当前一致   → 不发布、不广播
+// 注意：值本身仍然写入诊断台账，所以「有多少次是回声」事后可查。
+#define kVolumeEpsilon 1e-6f
+
+static void CountAbsorbedWrite(void)
+{
+    if (gIODiag == NULL) return;
+    __atomic_add_fetch(&gIODiag->volWriters.absorbedWrites, 1, __ATOMIC_RELAXED);
+}
+
+// 返回 true 表示状态真的变了（调用方据此决定 ShmPublishVolume + NotifyVolumeChanged）
+static bool SetVolumeScalarIdempotent(Float32 v, pid_t pid)
+{
+    if (v < 0.0f) v = 0.0f;
+    if (v > 1.0f) v = 1.0f;
+
+    bool dirty = false;
+    pthread_mutex_lock(&gLock);
+    const Float32 old = (Float32)gState.volume;
+    if (fabsf(v - old) > kVolumeEpsilon)
+    {
+        gState.volume = v;
+        dirty = true;
+    }
+    if (gState.muted && v > 0.0f)      // 调音量即解除静音，与系统行为一致
+    {
+        gState.muted = false;
+        dirty = true;
+    }
+    pthread_mutex_unlock(&gLock);
+
+    RecordVolumeWrite(pid, v, false);
+    if (!dirty) CountAbsorbedWrite();
+    return dirty;
+}
+
+static bool SetMuteIdempotent(UInt32 v, pid_t pid)
+{
+    bool dirty = false;
+    pthread_mutex_lock(&gLock);
+    const bool want = (v != 0);
+    if (want != gState.muted)
+    {
+        gState.muted = want;
+        dirty = true;
+    }
+    const Float32 cur = (Float32)gState.volume;
+    pthread_mutex_unlock(&gLock);
+
+    RecordVolumeWrite(pid, cur, true);
+    if (!dirty) CountAbsorbedWrite();
+    return dirty;
 }
 
 // 音量/静音写入成功后必须主动广播，否则 HAL 与「控制中心 / 音量键 / 声音设置」
@@ -1584,8 +1769,8 @@ static OSStatus Driver_SetPropertyData(AudioServerPlugInDriverRef inDriver,
     {
         char sel[5];
         FourCCToString(inAddress->mSelector, sel);
-        os_log(MHLog(), "SET obj=%{public}u sel=%{public}s size=%{public}u",
-               (unsigned)inObjectID, sel, (unsigned)inDataSize);
+        os_log(MHLog(), "SET obj=%{public}u sel=%{public}s size=%{public}u pid=%{public}d",
+               (unsigned)inObjectID, sel, (unsigned)inDataSize, (int)inClientProcessID);
         gSetLogCount++;
     }
 
@@ -1595,27 +1780,23 @@ static OSStatus Driver_SetPropertyData(AudioServerPlugInDriverRef inDriver,
         if (inAddress->mSelector == kAudioLevelControlPropertyScalarValue)
         {
             if (inDataSize < sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
-            Float32 v = *(const Float32*)inData;
-            if (v < 0.0f) v = 0.0f;
-            if (v > 1.0f) v = 1.0f;
-            pthread_mutex_lock(&gLock);
-            gState.volume = v;
-            gState.muted = false;          // 调音量即解除静音，与系统行为一致
-            pthread_mutex_unlock(&gLock);
-            ShmPublishVolume();
-            NotifyVolumeChanged(inObjectID, inAddress);
+            const Float32 v = *(const Float32*)inData;
+            if (SetVolumeScalarIdempotent(v, inClientProcessID))
+            {
+                ShmPublishVolume();
+                NotifyVolumeChanged(inObjectID, inAddress);
+            }
             return noErr;
         }
         if (inAddress->mSelector == kAudioLevelControlPropertyDecibelValue)
         {
             if (inDataSize < sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
-            Float32 db = *(const Float32*)inData;
-            pthread_mutex_lock(&gLock);
-            gState.volume = DecibelsToScalar(db);
-            gState.muted = false;
-            pthread_mutex_unlock(&gLock);
-            ShmPublishVolume();
-            NotifyVolumeChanged(inObjectID, inAddress);
+            const Float32 db = *(const Float32*)inData;
+            if (SetVolumeScalarIdempotent(DecibelsToScalar(db), inClientProcessID))
+            {
+                ShmPublishVolume();
+                NotifyVolumeChanged(inObjectID, inAddress);
+            }
             return noErr;
         }
         return kAudioHardwareUnknownPropertyError;
@@ -1624,12 +1805,12 @@ static OSStatus Driver_SetPropertyData(AudioServerPlugInDriverRef inDriver,
     {
         if (inAddress->mSelector != kAudioBooleanControlPropertyValue) return kAudioHardwareUnknownPropertyError;
         if (inDataSize < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-        UInt32 v = *(const UInt32*)inData;
-        pthread_mutex_lock(&gLock);
-        gState.muted = (v != 0);
-        pthread_mutex_unlock(&gLock);
-        ShmPublishVolume();
-        NotifyVolumeChanged(inObjectID, inAddress);
+        const UInt32 v = *(const UInt32*)inData;
+        if (SetMuteIdempotent(v, inClientProcessID))
+        {
+            ShmPublishVolume();
+            NotifyVolumeChanged(inObjectID, inAddress);
+        }
         return noErr;
     }
 
@@ -1638,38 +1819,34 @@ static OSStatus Driver_SetPropertyData(AudioServerPlugInDriverRef inDriver,
         case kAudioDevicePropertyVolumeScalar:
         {
             if (inDataSize < sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
-            Float32 v = *(const Float32*)inData;
-            if (v < 0.0f) v = 0.0f;
-            if (v > 1.0f) v = 1.0f;
-            pthread_mutex_lock(&gLock);
-            gState.volume = v;
-            gState.muted = false;
-            pthread_mutex_unlock(&gLock);
-            ShmPublishVolume();
-            NotifyVolumeChanged(inObjectID, inAddress);
+            const Float32 v = *(const Float32*)inData;
+            if (SetVolumeScalarIdempotent(v, inClientProcessID))
+            {
+                ShmPublishVolume();
+                NotifyVolumeChanged(inObjectID, inAddress);
+            }
             return noErr;
         }
         case kAudioDevicePropertyVolumeDecibels:
         {
             if (inDataSize < sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
-            Float32 db = *(const Float32*)inData;
-            pthread_mutex_lock(&gLock);
-            gState.volume = DecibelsToScalar(db);
-            gState.muted = false;
-            pthread_mutex_unlock(&gLock);
-            ShmPublishVolume();
-            NotifyVolumeChanged(inObjectID, inAddress);
+            const Float32 db = *(const Float32*)inData;
+            if (SetVolumeScalarIdempotent(DecibelsToScalar(db), inClientProcessID))
+            {
+                ShmPublishVolume();
+                NotifyVolumeChanged(inObjectID, inAddress);
+            }
             return noErr;
         }
         case kAudioDevicePropertyMute:
         {
             if (inDataSize < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-            UInt32 v = *(const UInt32*)inData;
-            pthread_mutex_lock(&gLock);
-            gState.muted = (v != 0);
-            pthread_mutex_unlock(&gLock);
-            ShmPublishVolume();
-            NotifyVolumeChanged(inObjectID, inAddress);
+            const UInt32 v = *(const UInt32*)inData;
+            if (SetMuteIdempotent(v, inClientProcessID))
+            {
+                ShmPublishVolume();
+                NotifyVolumeChanged(inObjectID, inAddress);
+            }
             return noErr;
         }
         default:
