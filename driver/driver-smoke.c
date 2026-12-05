@@ -19,6 +19,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include "MacHeadSharedMemory.h"
+#include "MacHeadIODiag.h"
 
 static int gFailures = 0;
 static int gChecks = 0;
@@ -660,6 +661,45 @@ int main(int argc, char** argv)
 
     st = iface->StopIO(driver, devID, 1);
     CHECK(st == noErr, "StopIO 成功（收尾）");
+
+    // === v3 争用探针：方案 A 之后锁已无非实时持有者，overlapEvents 必须为 0 ===
+    // 这一项同时验证两件事：StartIO/StopIO 在正常边界不会误报"撞上实时线程"，
+    // 以及 WriteMix 确实在记持锁耗时（maxHoldTicks > 0 说明埋点接上了）。
+    printf("  -- v3 争用探针 --\n");
+    {
+        char dpath[512];
+        snprintf(dpath, sizeof(dpath), "%s.iodiag", SmokeShmPath());
+        int dfd = open(dpath, O_RDONLY);
+        if (dfd < 0)
+        {
+            CHECKF(false, "诊断文件可打开（%s）", dpath);
+        }
+        else
+        {
+            MacHeadIODiag* dg = (MacHeadIODiag*)mmap(NULL, sizeof(MacHeadIODiag),
+                                                     PROT_READ, MAP_SHARED, dfd, 0);
+            if (dg == MAP_FAILED)
+            {
+                CHECK(false, "诊断文件可 mmap");
+            }
+            else
+            {
+                CHECK(dg->magic == kMacHeadIODiagMagic, "诊断文件 magic 正确");
+                CHECKF(dg->version >= 3u, "诊断布局为 v3（实测 v%u）", dg->version);
+                CHECKF(dg->overlapEvents == 0,
+                       "正常 StartIO/StopIO 边界不误报争用（实测 %llu 次）",
+                       (unsigned long long)dg->overlapEvents);
+                CHECKF(dg->maxHoldTicks > 0,
+                       "WriteMix 持锁耗时已记录（maxHoldTicks=%llu）",
+                       (unsigned long long)dg->maxHoldTicks);
+                CHECKF(dg->doCalled[kIODiag_WriteMix] > 0,
+                       "WriteMix doCalled 增长（%llu 次）",
+                       (unsigned long long)dg->doCalled[kIODiag_WriteMix]);
+                munmap(dg, sizeof(MacHeadIODiag));
+            }
+            close(dfd);
+        }
+    }
 
     printf("\n=== 结果 ===\n");
     if (gFailures == 0) printf("✅ 全部通过（%d 项检查）\n", gChecks);

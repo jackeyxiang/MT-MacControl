@@ -17,6 +17,16 @@
  *   contendedCycles—— WriteMix 抢不到混音锁、整周期被丢掉的次数（每丢一次 = 一段静音）。
  *   ringOverrun    —— 环满丢弃的帧数（写端跑在读端前面，会听成"卡一下"）。
  * 判读：正常运行三者都应为 0；非 0 就是可直接定位的失真源。
+ *
+ * v3 追加（2026-12-05，方案 A：清空非实时临界区）：
+ *   overlapEvents —— StartIO/StopIO 撞见「实时线程正在一个 IO 周期内」的次数。
+ *                    这是 gMixLock 存在的**唯一**理由的度量：v3 之后非实时线程
+ *                    不再持锁，若此值长期为 0，说明争用窗口从未存在，直写分支
+ *                    可以永久删掉；一旦非 0，就必须回退到双缓冲发布（ping-pong）。
+ *   maxHoldTicks  —— WriteMix 持锁的最长耗时（mach 绝对时基 ticks）。
+ *                    用来看临界区是否还在"几微秒"量级；换算：
+ *                    ticks / mach_timebase_info.denom * numer = 纳秒。
+ *                    它也是将来若要开启 chunk>1 聚合的余量依据。
  */
 #ifndef MACHEAD_IODIAG_H
 #define MACHEAD_IODIAG_H
@@ -25,7 +35,7 @@
 
 #define kMacHeadIODiagPath "/tmp/com.machead.iodiag"
 #define kMacHeadIODiagMagic 0x4D484944u  // 'MHID'
-#define kMacHeadIODiagVersion 2u
+#define kMacHeadIODiagVersion 3u
 
 // 10 种 IO 操作，索引即数组下标
 enum {
@@ -50,6 +60,8 @@ typedef struct {
     volatile uint64_t clipSamples;       // v2
     volatile uint64_t contendedCycles;   // v2
     volatile uint64_t ringOverrun;       // v2
+    volatile uint64_t overlapEvents;     // v3
+    volatile uint64_t maxHoldTicks;      // v3
     volatile uint32_t magic;
     volatile uint32_t version;
 } MacHeadIODiag;

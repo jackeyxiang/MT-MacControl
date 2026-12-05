@@ -196,6 +196,10 @@ static UInt64  gMixWriteCount = 0;
 static UInt64  gMixContended = 0;        // IO 线程抢锁失败丢掉的周期数（诊断）
 static UInt64  gMixClipped = 0;          // 被限幅的样本数（诊断）
 static pthread_mutex_t gMixLock = PTHREAD_MUTEX_INITIALIZER;
+// 1 = 实时线程正处于一个 IO 周期的临界区内。
+// StartIO/StopIO 在 v3 方案 A 之后不再持锁，改为读这个标志：若撞见 1，
+// 说明 HAL 真的会在 IO 未停时调 StopIO —— 那时必须回退到双缓冲发布。
+static volatile uint32_t gRTInCycle = 0;
 
 // ==== 写环粒度：跟随 IO 周期，不做固定大块聚合 ====
 // 2026-12-04 21:50 实测：曾把这里聚合成 512 帧大块，结果反而更糟——
@@ -411,6 +415,10 @@ static void IODiagAttach(void)
     close(fd);
     if (p == MAP_FAILED) return;
     gIODiag = (MacHeadIODiag*)p;
+    // 清零整个映射：ftruncate 只保证"够长"，不保证"内容新"。旧版本（v1/v2）的诊断
+    // 文件布局更短，其 magic/version 正好落在 v3 的 overlapEvents/maxHoldTicks 位置上。
+    // 不清零的话，从未累加过的计数会读到上一个版本的残留字节（实测读成 98 亿次）。
+    memset(p, 0, sizeof(MacHeadIODiag));
     __atomic_store_n(&gIODiag->magic, kMacHeadIODiagMagic, __ATOMIC_RELAXED);
     __atomic_store_n(&gIODiag->version, kMacHeadIODiagVersion, __ATOMIC_RELAXED);
 }
@@ -1698,13 +1706,25 @@ static OSStatus Driver_StartIO(AudioServerPlugInDriverRef inDriver, AudioObjectI
     __atomic_store_n(&gIOIsRunning, (uint32_t)1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&gLock);
 
-    // 每次 StartIO 都从干净状态开始
-    pthread_mutex_lock(&gMixLock);
-    gMixFrames = 0;
-    gOutFrames = 0;
-    memset(gMixBuf, 0, sizeof(gMixBuf));
-    memset(gOutBuf, 0, sizeof(gOutBuf));
-    pthread_mutex_unlock(&gMixLock);
+    // 每次 StartIO 都从干净状态开始。
+    //
+    // 方案 A（2026-12-05）：生产配置 chunk=1 时这里原本做的全是空转 ——
+    //   · gMixFrames 每周期在 MixFlushLocked 末尾就归零，临界区外恒为 0；
+    //   · gOutBuf 只在聚合模式（chunk>1）下被写过，chunk=1 时从未填过，
+    //     对应的 memset 每次 StartIO 白清 64KB。
+    // 原来这里也持 gMixLock，使"非实时线程"参与争用；而 WriteMix 用 trylock，
+    // 一旦撞上就丢掉整个 IO 周期（= 一个无淡入的硬缺口，听感即"咔"）。
+    // 既然无事可做，就不该持锁：争用窗口从"概率极低"变成"结构上不存在"。
+    // 仅在聚合模式下清理上一会话的残留尾巴。
+    if (gOutputChunkFrames > 1)
+    {
+        pthread_mutex_lock(&gMixLock);
+        gMixFrames = 0;
+        gOutFrames = 0;
+        memset(gMixBuf, 0, sizeof(gMixBuf));
+        memset(gOutBuf, 0, sizeof(gOutBuf));
+        pthread_mutex_unlock(&gMixLock);
+    }
 
     if (gShm != NULL)
     {
@@ -1721,12 +1741,26 @@ static OSStatus Driver_StartIO(AudioServerPlugInDriverRef inDriver, AudioObjectI
 static OSStatus Driver_StopIO(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID, UInt32 inClientID)
 {
     if (inDeviceObjectID != kObjectID_Device) return kAudioHardwareBadObjectError;
-    // 停止前把最后一个周期残留的数据写出去，否则每段播放的尾巴会丢
-    pthread_mutex_lock(&gMixLock);
-    MixFlushLocked();
-    FlushOutputLocked();       // 不足一块的数据也要推出去
-    gMixFrames = 0;
-    pthread_mutex_unlock(&gMixLock);
+    // 停止前把最后一个周期残留的数据写出去，否则每段播放的尾巴会丢。
+    //
+    // 方案 A（2026-12-05）：chunk=1 时 gOutFrames 每周期写完环就归零，
+    // 所以 FlushOutputLocked() 的 `if (gOutFrames == 0) return;` 必然命中，
+    // MixFlushLocked() 的 `if (gMixFrames == 0) return;` 同理 —— 这里原本是
+    // 纯空转，却持着 gMixLock。StopIO 是"IO 是否真的已停"的关键节点：
+    // 若它与实时线程相撞，trylock 就会失败、整周期被丢（爆音源）。
+    // 所以生产路径不持锁；改为记录 overlap 供长期观测（v3 tripwire）。
+    if (__atomic_load_n(&gRTInCycle, __ATOMIC_RELAXED) != 0 && gIODiag != NULL)
+        __atomic_add_fetch(&gIODiag->overlapEvents, 1, __ATOMIC_RELAXED);
+
+    // 聚合模式仍有残留尾巴，保留加锁 flush（实验路径，非默认）
+    if (gOutputChunkFrames > 1)
+    {
+        pthread_mutex_lock(&gMixLock);
+        MixFlushLocked();
+        FlushOutputLocked();       // 不足一块的数据也要推出去
+        gMixFrames = 0;
+        pthread_mutex_unlock(&gMixLock);
+    }
 
     pthread_mutex_lock(&gLock);
     gState.ioRunning = false;
@@ -1890,8 +1924,10 @@ static OSStatus Driver_DoIOOperation(AudioServerPlugInDriverRef inDriver,
         if (frames == 0) return noErr;
         if (frames > kMaxIOMixFrames)
         {
-            __atomic_add_fetch(&gMixContended, 1, __ATOMIC_RELAXED);
-            if (gIODiag != NULL) __atomic_add_fetch(&gIODiag->contendedCycles, 1, __ATOMIC_RELAXED);
+            // 格式协商异常（HAL 给的缓冲比我们声明的 8192 上限还大）：截断处理。
+            // 这不属于"争用"，不再计入 contendedCycles（v3 起该计数只表示争锁失败，
+            // 是判断 HAL 是否并发调 IO 的 tripwire，不能被别的事污染）。
+            // 真出现时 shm 的 maxIOBufferFrames 会暴露实际值。
             frames = kMaxIOMixFrames;
         }
         if (gShm != NULL && frames > gShm->writer.maxIOBufferFrames)
@@ -1899,13 +1935,23 @@ static OSStatus Driver_DoIOOperation(AudioServerPlugInDriverRef inDriver,
 
         const Float32 gain = LoadIOGain();
 
+        // 本周期已进入临界区：供 StartIO/StopIO 判断"是否真的撞上实时线程"。
+        __atomic_store_n(&gRTInCycle, 1u, __ATOMIC_RELAXED);
+
         // 实时线程只允许 trylock：拿不到就丢掉这一周期（计数），绝不等待。
+        // v3 方案 A 之后，锁已没有任何非实时持有者（StartIO/StopIO 都改成
+        // 只读一个原子标志），因此这条分支理论上不可达 —— 保留它是为了让
+        // contendedCycles 继续当"HAL 是否并发调 IO"的探针：一旦非 0，
+        // 说明单 IO 线程的前提不成立，必须回退到双缓冲发布方案。
         if (pthread_mutex_trylock(&gMixLock) != 0)
         {
+            __atomic_store_n(&gRTInCycle, 0u, __ATOMIC_RELAXED);
             __atomic_add_fetch(&gMixContended, 1, __ATOMIC_RELAXED);
             if (gIODiag != NULL) __atomic_add_fetch(&gIODiag->contendedCycles, 1, __ATOMIC_RELAXED);
             return noErr;
         }
+
+        const uint64_t holdT0 = mach_absolute_time();
 
         // 把 HAL 混好的样本乘增益后写入 gMixBuf，然后立即 flush。
         // 每周期一次调用 = 每周期一次写环，写入量严格 = 采样率，与客户端数无关。
@@ -1917,7 +1963,19 @@ static OSStatus Driver_DoIOOperation(AudioServerPlugInDriverRef inDriver,
         }
         MixFlushLocked();   // 限幅 + 写环 + 清缓冲
 
+        // 临界区耗时上界：正常情况下是"几百个 float 的乘 + 一次 memcpy 到环"，
+        // 应稳定在个位数微秒。若它涨到接近一个缓冲周期（256 帧=5.3ms），
+        // 说明临界区里混进了慢操作（日志、系统调用、页错误），必须先修它，
+        // 否则任何并发保护都只是掩盖问题。
+        if (gIODiag != NULL)
+        {
+            const uint64_t holdTicks = mach_absolute_time() - holdT0;
+            if (holdTicks > __atomic_load_n(&gIODiag->maxHoldTicks, __ATOMIC_RELAXED))
+                __atomic_store_n(&gIODiag->maxHoldTicks, holdTicks, __ATOMIC_RELAXED);
+        }
+
         pthread_mutex_unlock(&gMixLock);
+        __atomic_store_n(&gRTInCycle, 0u, __ATOMIC_RELAXED);
         return noErr;
     }
 
