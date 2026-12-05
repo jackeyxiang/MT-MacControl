@@ -6,7 +6,8 @@
  *   clipSamples      被 ±1.0 硬限幅削平的样本数 —— 混音超过 0 dBFS 的谐波失真
  *   contendedCycles  WriteMix 抢不到混音锁、整周期被丢掉的次数 —— 一段突发静音
  *   ringOverrun      环满丢弃的帧数 —— 写端跑在读端前面
- * 三者任一非 0 就是可以直接定位的失真源，不必靠耳朵反复试。
+ * clipSamples / contendedCycles 非 0 才是热路径的失真源，必须查；
+ * ringOverrun 是累计量，通常为启动瞬态或读端离场残留，要看它是否还在增长。
  *
  * v3 追加（方案 A）：把「争用到底有没有发生过」也变成可度量的事实。
  *   overlapEvents  StartIO/StopIO 撞见实时线程正在跑周期的次数（应为 0）
@@ -206,9 +207,26 @@ int main(int argc, char** argv)
         printf("\n[失真计数] clipSamples=%llu  contendedCycles=%llu  ringOverrun=%llu\n",
                (unsigned long long)clip, (unsigned long long)cont, (unsigned long long)ovr);
         if (clip == 0 && cont == 0 && ovr == 0)
-            printf("           → 全 0：当前混音没超 0 dBFS、没丢周期、没溢出\n");
+        {
+            printf("           → 全 0：没削波、没丢周期、没溢出\n");
+        }
         else
-            printf("           → 非 0：对应失真源已出现，见下方判读\n");
+        {
+            // 三个计数语义完全不同，混在一句话里会误导：ringOverrun 通常是历史残留，
+            // 而 clip / contend 非 0 才真的意味着热路径出了问题。
+            if (clip != 0)
+                printf("           → clipSamples 非 0：混音超过 0 dBFS 被硬限幅削平\n"
+                       "             （正常播放应为 0；做过强制削波测试则会留下痕迹）\n");
+            if (cont != 0)
+                printf("           → contendedCycles 非 0：WriteMix 抢不到锁、丢了整个 IO 周期\n"
+                       "             （应恒 0；非 0 说明有非实时线程在争锁）\n");
+            if (ovr != 0)
+                printf("           → ringOverrun 非 0：累计 %llu 帧，**绝大多数是历史残留**\n"
+                       "             （驱动 StartIO 后、转发器 attach 前写满环；或转发器重启时\n"
+                       "             「读端离场」被写满）。判断法：隔 5 秒再读一次，数值不动\n"
+                       "             = 启动瞬态、无需处理；持续增长才是运行期溢出。\n",
+                       (unsigned long long)ovr);
+        }
     }
 
     if (hasV3)
