@@ -68,6 +68,30 @@ rm "${MACOS_DIR}/${APP_NAME}_arm64" "${MACOS_DIR}/${APP_NAME}_x86_64"
 # Copy Info.plist to the bundle
 cp Resources/Info.plist "${APP_DIR}/Contents/Info.plist"
 
+# ---------- 内嵌音频转发器 helper ----------
+# MacHead Virtual Output 是 HAL 插件，只把音频写进共享内存环，本身不发声。
+# 必须有用户态进程把环里的样本送到物理输出（DELL P2415Q），这个进程就是 machead-forward。
+# 放进 Contents/Helpers 后由 LaunchAgent 常驻，App 只负责安装/修复/健康检查，
+# 用户不再需要手动开终端，也不依赖源码目录路径。
+HELPERS_DIR="${APP_DIR}/Contents/Helpers"
+mkdir -p "${HELPERS_DIR}"
+echo "Compiling audio forwarder helper..."
+for ARCH in arm64 x86_64; do
+  clang \
+    -target "${ARCH}-apple-macos12.0" \
+    -isysroot "${SDK_PATH}" \
+    -O2 -Wall \
+    -o "${HELPERS_DIR}/machead-forward_${ARCH}" \
+    driver/machead-forward.c \
+    -framework CoreAudio -framework AudioToolbox -framework CoreFoundation
+done
+lipo -create \
+  "${HELPERS_DIR}/machead-forward_arm64" \
+  "${HELPERS_DIR}/machead-forward_x86_64" \
+  -output "${HELPERS_DIR}/machead-forward"
+rm "${HELPERS_DIR}/machead-forward_arm64" "${HELPERS_DIR}/machead-forward_x86_64"
+chmod +x "${HELPERS_DIR}/machead-forward"
+
 # Parse arguments: [version] [build] [--no-install]
 # --no-install: build only, skip installing to /Applications and relaunching (for contributors / CI)
 NO_INSTALL=0

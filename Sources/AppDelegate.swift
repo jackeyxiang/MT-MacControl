@@ -11,6 +11,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // Run as an accessory (menu-bar only) app
         NSApp.setActivationPolicy(.accessory)
 
+        // 虚拟音频转发：按用户设置把 LaunchAgent 对齐到当前 App 路径并确保在跑。
+        // 异步执行，避免 launchctl 的进程开销拖慢菜单栏图标出现。
+        DispatchQueue.main.async {
+            AudioForwardService.shared.syncOnLaunch()
+        }
+
         // Register default preferences
         UserDefaults.standard.register(defaults: [
             "AppLanguage": "system",
