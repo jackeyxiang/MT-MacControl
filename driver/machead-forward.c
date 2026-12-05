@@ -198,23 +198,26 @@ static volatile uint64_t gSkipped    = 0;  // 为压延迟而丢弃的帧
 static volatile uint64_t gTrimEvents = 0;  // 治理触发次数
 static volatile uint64_t gTrimAvail  = 0;  // 最近一次触发时的积压
 static volatile uint64_t gExtraBufs  = 0;  // 出现 >1 个 buffer 的回调次数（格式协商异常）
-static volatile uint64_t gConvergeSkipped = 0;  // 启动相位收敛一次性丢弃的帧
 
 // 1 = 正在预热（只补静音、不消费），直到环里攒够 MH_PRIME_FRAMES
 static volatile uint32_t gPriming = 1;
 // 环空开始的时刻（秒）。用来区分「偶发一瞬间取空」和「真的断流」：
 // 前者只补一次静音，后者才值得退回预热。
 static double gStarveSince = 0;
-// 1 = 本会话已完成一次启动相位收敛（只在第一个有数据的回调上做，reset 在 SeekToLive）
-static volatile uint32_t gConvergeDone = 0;
 
-// 积压超过高水位就跳到低水位。
+// 延迟治理：把积压钉在目标水位附近（连续、幂等）。
 //
-// 为什么需要：环是**文件映射**，写读指针跨进程存活。设备刚启动时写端会突发
-// （一次性灌入半秒以上），之后两端同速，这份偏移就永久固化 —— 表现为
-// 「声音一直慢 0.6 秒」，而且永远不自愈。这里按水位削掉，把延迟拉回 ~68ms。
-#define MH_TRIM_HIGH_PCT  50u   // 超过环容量 50% 视为积压
-#define MH_TRIM_LOW_PCT   10u   // 削到环容量 10%（32768×10% ≈ 68ms）
+// 关键认知（2026-12-05 实测）：写端与读端**没有漂移** —— 75 秒精确测量下两端都是
+// 47996.19 帧/秒，差值 0.00 帧/秒。所以积压不是慢慢涨上去的，而是被「一次性停顿」
+// 推上去的：启动对齐、切换输出设备、显示器休眠、系统卡顿 —— 任何一次让读端停住
+// 而写端继续写的事件，都会凭空加几百毫秒。
+//
+// 旧实现只有两条路：① 启动时一次性收敛（gConvergeDone，只做一次）；
+// ② 积压超过环容量 50% 才砍到 10%。落进 8.5%~50% 区间的积压 **没有任何路径
+// 能把它拉回来** —— 于是永久停在 313ms（2026-12-05 16:48 实测 lag=15052）。
+//
+// 现在合并成一条幂等规则：带内不动，一出带就削回目标。谁推上去的、推了多少都无所谓，
+// 下一个回调就纠正。稳态（在带内）是零成本比较。
 
 // 预热目标：环里不足这么多帧就先补静音、暂不消费，等写端把缓冲垫起来。
 //
@@ -222,17 +225,14 @@ static volatile uint32_t gConvergeDone = 0;
 // 读端就会周期性拿不到货；垫一段缓冲让抖动被吸收。这就是音频引擎都要预充缓冲的原因。
 #define MH_PRIME_FRAMES   4096u  // 4096/48000 ≈ 85ms
 
-// 启动相位收敛（P0-1）
+// 水位目标与死区。
 //
-// 现象：稳态 lag 恒为 10752 帧 = 224ms（2026-12-05 实测），看视频时声音比画面晚 0.2 秒。
-// 成因：`SeekToLive` 对齐到"当前写位置"之后，到 AudioUnit 真正开始拉数据这段
-//       （驱动装 AU、协商格式、启动 IO，实测约 200ms）里，驱动已经写进去一大截。
-//       之后两端速率完全相同（都是 48000/s），谁也不会追谁 —— 这份领先量就永久固化。
-// 对策：本会话第一次在有数据的回调上，把积压一次性削到目标水位（= 预热目标 85ms）。
-//       只削一次（gConvergeDone），稳态下是零成本分支；200ms 的延迟降到 85ms。
-//       削完用 2.7ms 淡入接上，避免硬跳变成"咔"一声。
-#define MH_LATENCY_TARGET_FRAMES  ((uint64_t)MH_PRIME_FRAMES)
-#define MH_LATENCY_DEADBAND       1024u  // 目标水位 + 一个缓冲窗口内算"已就位"，不折腾
+// 目标 = 预热目标（85ms）：足够吸收调度抖动，又不至于让唇音不同步。
+// 死区留一个 IO 缓冲（1024 帧 = 21ms）：HAL 的缓冲在 256/512 之间跳动，积压会跟着
+// 抖 ±512 帧，没有死区就会变成每几秒削一次、反而制造抖动。
+#define MH_LATENCY_TARGET_FRAMES  ((uint64_t)MH_PRIME_FRAMES)   // 4096 帧 ≈ 85ms
+#define MH_LATENCY_DEADBAND       1024u
+#define MH_LATENCY_MAX_FRAMES     (MH_LATENCY_TARGET_FRAMES + MH_LATENCY_DEADBAND)
 
 // 欠载时不能把信号硬切成 0：每 4ms 一次的「有信号→静音→有信号」跳变就是一串爆音
 // （用户描述的「炸裂」「发抖」很大一部分来自这里）。用 2.7ms 短斜坡淡出/淡入，
@@ -243,17 +243,17 @@ static uint32_t gFadeInLeft = 0;                // 恢复取到货后还需淡�
 
 static void LatencyGovernor(MacHeadSharedMemory* shm)
 {
-    uint64_t avail = mh_available(shm);
-    const uint64_t high = (uint64_t)kMacHeadRingFrames * MH_TRIM_HIGH_PCT / 100u;
-    if (avail <= high) return;
+    const uint64_t avail = mh_available(shm);
+    if (avail <= MH_LATENCY_MAX_FRAMES) return;          // 带内：不动手
 
-    const uint64_t low = (uint64_t)kMacHeadRingFrames * MH_TRIM_LOW_PCT / 100u;
-    uint64_t done = mh_skip(shm, avail - low);
+    const uint64_t done = mh_skip(shm, avail - MH_LATENCY_TARGET_FRAMES);
     if (done == 0) return;
 
     gSkipped += done;
     gTrimAvail = avail;
     gTrimEvents++;
+    // 削掉一段等于把播放位置往前跳，硬跳就是"咔"一声；用 2.7ms 淡入接上。
+    gFadeInLeft = MH_FADE_FRAMES;
 }
 
 static OSStatus RenderProc(void* inRefCon,
@@ -314,22 +314,7 @@ static OSStatus RenderProc(void* inRefCon,
 
         if (!gPriming)
         {
-            // 启动相位收敛：只在"本会话还没收敛过"时动手，且只削一次。
-            if (!gConvergeDone)
-            {
-                const uint64_t a2 = mh_available(shm);
-                if (a2 > MH_LATENCY_TARGET_FRAMES + MH_LATENCY_DEADBAND)
-                {
-                    const uint64_t excess = a2 - MH_LATENCY_TARGET_FRAMES;
-                    gConvergeSkipped += mh_skip(shm, excess);
-                    gFadeInLeft = MH_FADE_FRAMES;   // 削掉一段后短淡入，避免硬跳变
-                    gConvergeDone = 1;
-                }
-                else if (a2 >= MH_LATENCY_TARGET_FRAMES)
-                {
-                    gConvergeDone = 1;              // 已在目标水位，无需干预
-                }
-            }
+            // 延迟由每次回调开头的 LatencyGovernor 统一治理，这里不再单独收敛。
 
             // 驱动侧已乘过音量，这里原样搬 —— 不要再乘一次
             got = mh_read(shm, out, inNumberFrames);
@@ -451,8 +436,6 @@ static void SeekToLive(MacHeadSharedMemory* shm)
     __atomic_store_n(&shm->reader.readFrame,
                      __atomic_load_n(&shm->writer.writeFrame, __ATOMIC_ACQUIRE),
                      __ATOMIC_RELEASE);
-    // 新会话 = 新的相位关系：允许再收敛一次
-    gConvergeDone = 0;
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -653,7 +636,6 @@ int main(int argc, char** argv)
     double lastPrint = t0;
     uint64_t lastPulled = 0;
     uint64_t lastTrim = 0;
-    uint64_t lastConverge = 0;
     int lastExtra = 0;
 
     while (!gStop && (seconds <= 0 || (NowSeconds() - t0) < seconds))
@@ -686,25 +668,16 @@ int main(int argc, char** argv)
                (unsigned long long)gSilence,
                (unsigned long long)mh_available(shm),
                (unsigned long long)gCalls);
-        // 积压治理是低频事件（稳态不该出现），只在变化时补一行，避免刷屏
+        // 延迟治理是低频事件（在带内时根本不触发），只在变化时补一行，避免刷屏
         if (gTrimEvents != lastTrim)
         {
             lastTrim = gTrimEvents;
-            printf("[latency] 积压 %llu 帧(%.0f ms) 超阈值 → 累计丢弃 %llu 帧，延迟回到 ~%u ms\n",
+            printf("[latency] 积压 %llu 帧(%.0f ms) 超出目标 → 削回 ~%llu 帧(%.0f ms)，累计丢弃 %llu 帧\n",
                    (unsigned long long)gTrimAvail,
                    (double)gTrimAvail * 1000.0 / (double)rate,
-                   (unsigned long long)gSkipped,
-                   (unsigned)((uint64_t)kMacHeadRingFrames * MH_TRIM_LOW_PCT * 1000u
-                              / 100u / rate));
-        }
-        if (gConvergeSkipped != lastConverge)
-        {
-            lastConverge = gConvergeSkipped;
-            printf("[latency] 启动相位收敛：丢弃 %llu 帧(%.0f ms)，延迟锁在 ~%llu 帧(%.0f ms)\n",
-                   (unsigned long long)gConvergeSkipped,
-                   (double)gConvergeSkipped * 1000.0 / (double)rate,
                    (unsigned long long)MH_LATENCY_TARGET_FRAMES,
-                   (double)MH_LATENCY_TARGET_FRAMES * 1000.0 / (double)rate);
+                   (double)MH_LATENCY_TARGET_FRAMES * 1000.0 / (double)rate,
+                   (unsigned long long)gSkipped);
         }
         if (gExtraBufs > 0 && lastExtra == 0)
         {
@@ -725,6 +698,7 @@ int main(int argc, char** argv)
     {
         double elapsed = NowSeconds() - t0;
         double underPct = gPulled ? 100.0 * (double)gSilence / (double)gPulled : 100.0;
+        const uint64_t finalAvail = (shm != NULL) ? mh_available(shm) : 0;
         printf("\n--- 汇总 ---\n");
         printf("运行时长   : %.2f 秒\n", elapsed);
         printf("已转发     : %llu 帧 = %.2f 秒音频（回调 %llu 次，峰值缓冲 %u 帧）\n",
@@ -737,14 +711,16 @@ int main(int argc, char** argv)
                (unsigned long long)gSkipped,
                (double)gSkipped * 1000.0 / (double)rate,
                (unsigned long long)gTrimEvents);
-        printf("启动收敛   : %llu 帧（%.1f ms，一次性；0 表示启动就没有多余相位）\n",
-               (unsigned long long)gConvergeSkipped,
-               (double)gConvergeSkipped * 1000.0 / (double)rate);
+        printf("当前积压   : %llu 帧（%.1f ms，目标 %llu 帧 %.1f ms）\n",
+               (unsigned long long)finalAvail,
+               (double)finalAvail * 1000.0 / (double)rate,
+               (unsigned long long)MH_LATENCY_TARGET_FRAMES,
+               (double)MH_LATENCY_TARGET_FRAMES * 1000.0 / (double)rate);
         printf("音频峰值   : %.4f（驱动已乘过设备音量，故不必等于音源幅度）\n", gPeak);
-        printf("SUMMARY pulled=%llu under=%llu calls=%llu peak=%.4f skip=%llu converge=%llu\n",
+        printf("SUMMARY pulled=%llu under=%llu calls=%llu peak=%.4f skip=%llu trims=%llu avail=%llu\n",
                (unsigned long long)gPulled, (unsigned long long)gSilence,
                (unsigned long long)gCalls, gPeak, (unsigned long long)gSkipped,
-               (unsigned long long)gConvergeSkipped);
+               (unsigned long long)gTrimEvents, (unsigned long long)finalAvail);
 
         if (gCalls == 0)
         {
