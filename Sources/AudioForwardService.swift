@@ -51,8 +51,25 @@ final class AudioForwardService: ObservableObject {
     private let shmPath = "/tmp/com.machead.audio.ring"
     private let deviceNameHint = "MacHead Virtual Output"
 
-    private var timer: Timer?
+    /// 环采样节拍：只读 72 字节共享内存，不碰 CoreAudio，也不起进程
+    private static let sampleInterval: TimeInterval = 3.0
+    /// 全量健康检查节拍：要起一次 launchctl 进程，压到 10 秒
+    private static let healthInterval: TimeInterval = 10.0
+    /// 每 N 次健康检查才重新枚举一次设备（10s × 6 = 60s）
+    private static let deviceRecheckEvery = 6
+    /// 设备增删事件的合并窗口
+    private static let eventDebounce: TimeInterval = 1.0
+
+    private var sampleTimer: Timer?
+    private var healthTimer: Timer?
     private var lastSample: (frames: UInt64, at: Date)?
+    private var lastRingSession: UInt64?
+    private var healthTicks = 0
+    /// 后台那次 launchctl 还没回来时不再叠加，避免慢机器上堆积进程
+    private var agentCheckInFlight = false
+    private var deferredRefresh: DispatchWorkItem?
+    private var deviceListenerBlock: AudioObjectPropertyListenerBlock?
+    private var cachedDeviceID: AudioObjectID?
 
     // MARK: - 路径
 
@@ -115,7 +132,7 @@ final class AudioForwardService: ObservableObject {
             lastError = "App 包内缺少转发器：\(helperURL.path)"
             return
         }
-        guard macHeadDeviceID() != nil else {
+        guard macHeadDeviceID(force: true) != nil else {
             status = .driverMissing
             lastError = "HAL 驱动未安装：系统里找不到 \(deviceNameHint)"
             return
@@ -169,53 +186,196 @@ final class AudioForwardService: ObservableObject {
 
     // MARK: - 状态刷新
 
+    /// 全量刷新：用户操作后、UI 出现时调用，语义是「现在立刻看一次世界」。
     func refresh() {
+        refresh(forceDevice: true)
+    }
+
+    /// - Parameter forceDevice: 是否重新枚举设备。设备枚举会让 coreaudiod 走一遍
+    ///   插件列表（上次 91% CPU 风暴正是在这里被放大的），所以轮询路径只在必要时才做。
+    ///
+    /// 这条同步路径只给「用户刚点了按钮」用：调用方期望函数返回时状态已经更新。
+    /// 定时轮询走 `healthTick()`，它把起进程那一步丢到后台，不阻塞主线程。
+    private func refresh(forceDevice: Bool) {
         guard isEnabled else { status = .disabled; return }
         guard FileManager.default.fileExists(atPath: helperURL.path) else { status = .helperMissing; return }
-        guard macHeadDeviceID() != nil else { status = .driverMissing; return }
+        guard macHeadDeviceID(force: forceDevice) != nil else { status = .driverMissing; return }
+        applyAgentStatus(agentIsRunning())
+        sampleRing()
+    }
 
+    /// 起一次 launchctl 判断转发器是否在跑。**会阻塞**（等子进程退出），
+    /// 所以只在用户操作路径和后台队列里调用，绝不在主线程定时器里直接调。
+    private func agentIsRunning() -> Bool {
         let (code, output) = launchctl(["print", "\(domain)/\(Self.label)"])
-        if code == 0, output.contains("state = running") {
-            status = .running
-            lastError = nil
-        } else if code == 0 {
-            status = .stopped
-        } else {
+        return code == 0 && output.contains("state = running")
+    }
+
+    /// 落状态。值没变就不写 `@Published`，避免白通知 SwiftUI 重绘。
+    private func applyAgentStatus(_ running: Bool) {
+        if running {
+            if status != .running { status = .running }
+            if lastError != nil { lastError = nil }
+        } else if status != .stopped {
             status = .stopped
         }
-
-        sampleRing()
     }
 
     /// 读共享内存环，算转发速率。
     /// 注意：没有音频在播时 HAL 不会触发 IO 回调，writeFrame 不增长 ——
     /// 此时速率为 0 是「待机」，不能当成故障。
     private func sampleRing() {
-        guard let frames = ringWriteFrame() else {
-            forwardingRate = 0
-            lastSample = nil
+        guard let snapshot = ringSnapshot() else {
+            resetRate()
             return
         }
+        updateRate(snapshot.writeFrame)
+    }
+
+    /// 归零速率并丢弃采样基线。值没变时不写 `@Published`，
+    /// 否则待机状态下每 3 秒都会白通知一次 SwiftUI 重绘。
+    private func resetRate() {
+        if forwardingRate != 0 { forwardingRate = 0 }
+        lastSample = nil
+    }
+
+    private func updateRate(_ frames: UInt64) {
         let now = Date()
-        if let last = lastSample {
-            let dt = now.timeIntervalSince(last.at)
-            if dt >= 1.0 {
-                let delta = frames >= last.frames ? frames - last.frames : 0
-                forwardingRate = Double(delta) / dt
-                lastSample = (frames, now)
-            }
-        } else {
+        guard let last = lastSample else {
             lastSample = (frames, now)
+            return
         }
+        let dt = now.timeIntervalSince(last.at)
+        guard dt >= 1.0 else { return }
+        let delta = frames >= last.frames ? frames - last.frames : 0
+        forwardingRate = Double(delta) / dt
+        lastSample = (frames, now)
     }
 
     private func startPolling() {
-        timer?.invalidate()
-        // 3 秒足够反映启停，又不会让 UI 频繁重绘
-        timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-            self?.refresh()
+        sampleTimer?.invalidate()
+        healthTimer?.invalidate()
+
+        sampleTimer = Timer.scheduledTimer(withTimeInterval: Self.sampleInterval, repeats: true) { [weak self] _ in
+            self?.sampleTick()
         }
-        if let timer { RunLoop.main.add(timer, forMode: .common) }
+        healthTimer = Timer.scheduledTimer(withTimeInterval: Self.healthInterval, repeats: true) { [weak self] _ in
+            self?.healthTick()
+        }
+        for timer in [sampleTimer, healthTimer].compactMap({ $0 }) {
+            RunLoop.main.add(timer, forMode: .common)
+        }
+        installDeviceListener()
+    }
+
+    /// 3 秒一次的便宜节拍：只读 72 字节共享内存。
+    ///
+    /// 唯一会升级成全量检查的信号是「驱动换了一轮」（`sessionId` 变）：那意味着
+    /// coreaudiod 或驱动宿主进程重启了，设备 ID 可能被重新分配，缓存必须作废。
+    private func sampleTick() {
+        guard isEnabled else {
+            if status != .disabled { status = .disabled }
+            resetRate()
+            lastRingSession = nil
+            return
+        }
+        guard let snapshot = ringSnapshot() else {
+            resetRate()
+            return
+        }
+        if let previous = lastRingSession, previous != snapshot.sessionId {
+            NSLog("[MacHead] 共享内存 session 变化 %llu → %llu，立即全量刷新",
+                  previous, snapshot.sessionId)
+            cachedDeviceID = nil
+            refresh(forceDevice: true)
+        }
+        lastRingSession = snapshot.sessionId
+        updateRate(snapshot.writeFrame)
+    }
+
+    /// 10 秒一次的全量检查。
+    ///
+    /// 分两截：设备枚举（0.5ms 级）留在主线程；`launchctl print` 要 fork 子进程，
+    /// 一旦在定时器里同步调用就是「每 10 秒卡一下」的来源，所以丢到后台队列，
+    /// 结果再回主线程落状态。
+    ///
+    /// 每 6 次（60 秒）额外重新枚举一次设备，兜住可能丢失的 listener 注册
+    /// （coreaudiod 重启后，进程侧注册的 listener 会失效且不会自动恢复）。
+    private func healthTick() {
+        guard isEnabled else { return }
+        guard FileManager.default.fileExists(atPath: helperURL.path) else {
+            if status != .helperMissing { status = .helperMissing }
+            return
+        }
+        healthTicks += 1
+        guard macHeadDeviceID(force: healthTicks % Self.deviceRecheckEvery == 0) != nil else {
+            if status != .driverMissing { status = .driverMissing }
+            return
+        }
+        guard !agentCheckInFlight else { return }
+        agentCheckInFlight = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            let running = self.agentIsRunning()
+            DispatchQueue.main.async {
+                self.agentCheckInFlight = false
+                self.applyAgentStatus(running)
+                self.sampleRing()
+            }
+        }
+    }
+
+    // MARK: - 设备变更监听
+
+    /// 监听系统设备列表。虚拟设备被装/卸、显示器插拔、蓝牙连断都会触发。
+    ///
+    /// 这取代了原来「每 3 秒枚举全部设备并逐个查名字」的做法 —— 后者每次都要
+    /// coreaudiod 遍历一遍插件列表，正是上次 CPU 冲到 91% 的放大器。
+    private func installDeviceListener() {
+        guard deviceListenerBlock == nil else { return }
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.deviceListChanged()
+        }
+        let result = AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject), &address, DispatchQueue.main, block)
+        if result == noErr {
+            deviceListenerBlock = block
+        } else {
+            NSLog("[MacHead] 设备 listener 注册失败：%d，退回 60 秒兜底枚举", result)
+        }
+    }
+
+    /// 设备增删常常成串到达（插拔 USB、蓝牙断开重连、驱动加载），合并成一次查询。
+    private func deviceListChanged() {
+        guard isEnabled else { return }
+        cachedDeviceID = nil
+        deferredRefresh?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.deferredRefresh = nil
+            self?.refresh(forceDevice: true)
+        }
+        deferredRefresh = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.eventDebounce, execute: work)
+    }
+
+    deinit {
+        sampleTimer?.invalidate()
+        healthTimer?.invalidate()
+        deferredRefresh?.cancel()
+        if let block = deviceListenerBlock {
+            var address = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDevices,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject), &address, DispatchQueue.main, block)
+        }
     }
 
     // MARK: - LaunchAgent 落地
@@ -305,7 +465,18 @@ final class AudioForwardService: ObservableObject {
     // MARK: - CoreAudio / 共享内存
 
     /// 找虚拟设备。驱动没装时返回 nil，UI 据此提示「先安装驱动」。
-    private func macHeadDeviceID() -> AudioObjectID? {
+    ///
+    /// - Parameter force: false 时优先用缓存。一次设备枚举要 coreaudiod 遍历插件列表，
+    ///   代价比读一个属性高一个量级，所以只有 listener 触发、`sessionId` 变化、
+    ///   用户操作时才强制重查。
+    private func macHeadDeviceID(force: Bool = false) -> AudioObjectID? {
+        if !force, let cached = cachedDeviceID { return cached }
+        let found = enumerateMacHeadDevice()
+        cachedDeviceID = found
+        return found
+    }
+
+    private func enumerateMacHeadDevice() -> AudioObjectID? {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -381,14 +552,22 @@ final class AudioForwardService: ObservableObject {
         return value
     }
 
-    /// 只读 128 字节：Header(64) + Writer 前 64。
-    /// writeFrame 在 writer 偏移 0，即文件偏移 64。
-    private func ringWriteFrame() -> UInt64? {
+    /// 共享内存里两处需要的东西，一次读回：`sessionId`（偏移 24）与
+    /// `writeFrame`（偏移 64）。72 字节足够覆盖到后者结尾。
+    private struct RingSnapshot {
+        let writeFrame: UInt64
+        let sessionId: UInt64
+    }
+
+    private func ringSnapshot() -> RingSnapshot? {
         guard let handle = FileHandle(forReadingAtPath: shmPath) else { return nil }
         defer { try? handle.close() }
         guard let data = try? handle.read(upToCount: 72), data.count >= 72 else { return nil }
-        return data.withUnsafeBytes { raw -> UInt64 in
-            raw.loadUnaligned(fromByteOffset: 64, as: UInt64.self)
+        return data.withUnsafeBytes { raw in
+            RingSnapshot(
+                writeFrame: raw.loadUnaligned(fromByteOffset: 64, as: UInt64.self),
+                sessionId: raw.loadUnaligned(fromByteOffset: 24, as: UInt64.self)
+            )
         }
     }
 }
